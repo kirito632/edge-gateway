@@ -31,8 +31,10 @@ last_updated: 2026-11-23
 
 - 2026-11-23：采用自定义 `cache`/`syslog` 原始 Flash 分区 + NOR 位清零逻辑删除，避免频繁擦除 —— `partitions.csv`, `components/edge_storage/`
 - 2026-11-23：PSRAM 启用 `CONFIG_SPIRAM_IGNORE_NOTFOUND=y`，兼容无 PSRAM 硬件降级 —— `sdkconfig.defaults`
+- 2026-11-23：MQTT 补传与遥测改用 `net_mqtt_publish_qos1_sync`（PUBACK 信号量 + `s_last_puback_msg_id` 防双核抢占竞态），仅收到 Broker PUBACK 后才 `edge_cache_ack()`；下行控制走 `s_cmd_queue` + 内置 `cJSON` 解耦并回传 `cmd_ack` —— `components/net_mqtt/`, `main/app_main.c`
 
 ## 三、高频避坑
 
 - ⚠️ 修改 `sdkconfig.defaults` 后若已有 `sdkconfig`，需删除旧 `sdkconfig` 或用 `idf.py reconfigure` 才会生效 —— `#esp-idf`
 - ⚠️ 修改 `partitions.csv` 或 GPIO 映射属红线，须同步检查 `diagram.json` 与 `edge_storage` 偏移假设 —— `#hardware`
+- ⚠️ Windows 受限沙箱调用 ESP-IDF 工具链会触发 `WinError 623` DLL 重定位，`idf.py build` 需在非受限环境执行 —— `#windows #esp-idf`

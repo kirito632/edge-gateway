@@ -11,6 +11,7 @@
 
 static const char *TAG = "modbus_rtu";
 static int s_uart_num = UART_NUM_1;
+static volatile bool s_relay_state = false;
 
 /* Precomputed Modbus CRC-16 (polynomial 0x8005, reflected 0xA001) lookup tables */
 static const uint8_t s_crc_hi[256] = {
@@ -166,6 +167,60 @@ esp_err_t modbus_read_registers(uint8_t addr, uint8_t func, uint16_t reg_start,
         out_regs[i] = ((uint16_t)rx[3 + i * 2] << 8) | rx[4 + i * 2];
     }
     return ESP_OK;
+}
+
+esp_err_t modbus_write_single_register(uint8_t addr, uint16_t reg_addr, uint16_t value)
+{
+    uint8_t tx[8];
+    tx[0] = addr;
+    tx[1] = 0x06;
+    tx[2] = (reg_addr >> 8) & 0xFF;
+    tx[3] = reg_addr & 0xFF;
+    tx[4] = (value >> 8) & 0xFF;
+    tx[5] = value & 0xFF;
+
+    uint16_t crc = modbus_crc16(tx, 6);
+    tx[6] = crc & 0xFF;
+    tx[7] = (crc >> 8) & 0xFF;
+
+#if defined(CONFIG_GATEWAY_SIMULATE_SENSOR) || defined(SIMULATE_SENSOR)
+    s_relay_state = (value != 0);
+    ESP_LOGI(TAG, "SIM Modbus 0x06 TX: %02X %02X %02X %02X %02X %02X %02X %02X (relay=%s)",
+             tx[0], tx[1], tx[2], tx[3], tx[4], tx[5], tx[6], tx[7],
+             s_relay_state ? "ON" : "OFF");
+    return ESP_OK;
+#else
+    uart_flush_input(s_uart_num);
+    uart_write_bytes(s_uart_num, tx, sizeof(tx));
+    uart_wait_tx_done(s_uart_num, pdMS_TO_TICKS(100));
+
+    uint8_t rx[16] = {0};
+    int rx_len = uart_read_bytes(s_uart_num, rx, 8, pdMS_TO_TICKS(300));
+    if (rx_len == 5 && rx[0] == addr && rx[1] == (0x06 | 0x80)) {
+        ESP_LOGW(TAG, "Modbus 0x06 exception response: code=0x%02X", rx[2]);
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    if (rx_len != 8) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    uint16_t crc_calc = modbus_crc16(rx, 6);
+    uint16_t crc_recv = (uint16_t)rx[6] | ((uint16_t)rx[7] << 8);
+    if (crc_calc != crc_recv) {
+        return ESP_ERR_INVALID_CRC;
+    }
+    if (memcmp(tx, rx, 6) != 0) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
+    s_relay_state = (value != 0);
+    return ESP_OK;
+#endif
+}
+
+bool modbus_get_relay_state(void)
+{
+    return s_relay_state;
 }
 
 void modbus_poll_all(gateway_telemetry_t *out_telemetry)

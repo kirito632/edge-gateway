@@ -40,9 +40,27 @@ bool net_mqtt_is_sim_offline(void);
 void net_mqtt_get_ip_str(char *buf, size_t len);
 
 /**
- * @brief Publish a JSON payload to the given MQTT topic (QoS 1).
+ * @brief Callback invoked when a payload arrives on the subscribed command topic.
+ */
+typedef void (*net_mqtt_cmd_cb_t)(const char *topic, const char *payload, size_t len);
+
+/**
+ * @brief Register command topic and handler callback (auto-subscribed on connect/reconnect).
+ */
+esp_err_t net_mqtt_set_cmd_handler(const char *cmd_topic, net_mqtt_cmd_cb_t cb);
+
+/**
+ * @brief Publish a JSON payload to the given MQTT topic (QoS 1, asynchronous enqueue).
  */
 esp_err_t net_mqtt_publish(const char *topic, const char *payload);
+
+/**
+ * @brief Publish a JSON payload with QoS 1 and block until broker PUBACK or timeout/disconnect.
+ *
+ * @return ESP_OK on confirmed PUBACK, ESP_ERR_TIMEOUT on timeout,
+ *         ESP_ERR_INVALID_STATE if disconnected before PUBACK, or ESP_FAIL on enqueue error.
+ */
+esp_err_t net_mqtt_publish_qos1_sync(const char *topic, const char *payload, uint32_t timeout_ms);
 
 #ifdef __cplusplus
 }

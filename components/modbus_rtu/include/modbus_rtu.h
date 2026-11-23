@@ -44,6 +44,17 @@ esp_err_t modbus_read_registers(uint8_t addr, uint8_t func, uint16_t reg_start,
                                 uint16_t reg_cnt, uint16_t *out_regs);
 
 /**
+ * @brief Write a single holding register (Modbus RTU function code 0x06).
+ *        In SIMULATE_SENSOR mode, builds the CRC16 frame and updates virtual relay state.
+ */
+esp_err_t modbus_write_single_register(uint8_t addr, uint16_t reg_addr, uint16_t value);
+
+/**
+ * @brief Return the last confirmed relay coil/register state (0 = OFF, 1 = ON).
+ */
+bool modbus_get_relay_state(void);
+
+/**
  * @brief Poll all configured Modbus slaves and populate telemetry snapshot.
  */
 void modbus_poll_all(gateway_telemetry_t *out_telemetry);

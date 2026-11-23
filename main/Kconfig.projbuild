@@ -38,6 +38,25 @@ menu "Edge Gateway Configuration"
         help
             MQTT topic for uploading sensor telemetry JSON.
 
+    config GATEWAY_MQTT_CMD_TOPIC
+        string "MQTT Downlink Command Topic"
+        default "esp32s3/edge_gateway/cmd"
+        help
+            MQTT topic subscribed for remote JSON control commands.
+
+    config GATEWAY_MQTT_ACK_TOPIC
+        string "MQTT Command ACK Topic"
+        default "esp32s3/edge_gateway/cmd_ack"
+        help
+            MQTT topic for publishing command execution acknowledgements.
+
+    config GATEWAY_MQTT_PUBACK_TIMEOUT_MS
+        int "MQTT QoS1 PUBACK Timeout (ms)"
+        default 3000
+        range 500 10000
+        help
+            Maximum time to wait for broker PUBACK before treating a QoS1 publish as failed.
+
     config GATEWAY_RS485_TX_PIN
         int "RS485 UART TX GPIO"
         default 17
