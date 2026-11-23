@@ -19,8 +19,8 @@ Step 5 交付核对         ══ 闸门 2：验收 + 顺手落盘 ══
 ### Step 1 加载上下文
 1. 读 `ai-workflow/MEMORY.md`。若 `status: uninitialized`，**不阻断流程**：AI 先自动探测项目信息（OS/shell、语言、包管理、静态检查/冒烟/全量命令、敏感文件）生成草案，连同闸门 1（或交付）一并请开发者确认。
 2. 读 `ai-workflow/STATES.md` 索引，只读本任务命中的模块块。
-3. 在 `ai-workflow/pitfalls/` 按模块名/文件名/标签检索命中项。
-4. **留档策略（按需建卡）**：仅当**跨会话/长任务、高风险/无 Git、或开发者明确要求留档**时，复制 `ai-workflow/templates/task_template.md` 到 `.ai-tasks/<YYYYMMDD-slug>/task.md`；普通单会话任务直接在对话闸门 1/2 结构化输出，不双写磁盘。
+3. 若 `ai-workflow/pitfalls/` 有记录文件，按模块名/标签检索命中项（单行避坑默认走 `MEMORY.md`，仅复杂故障建独立文件）。
+4. **留档策略**：**R 轨、预计改 ≥3 个文件、跨会话/无 Git、或开发者要求留档**时，闸门 1 **必须**按 `ai-workflow/templates/task_template.md` 将方案、影响面、澄清与验收清单落盘至 `.ai-tasks/<YYYYMMDD-slug>/task.md`；仅 N 轨直通（1~2 个文件）免建卡。
 5. 确认无其他进程或保存即格式化/监听构建同时改写目标文件。
 
 ### Step 2 调查（禁止脑补，能自查的不问人）
@@ -56,7 +56,7 @@ Step 5 交付核对         ══ 闸门 2：验收 + 顺手落盘 ══
 
 ### Step 5 交付核对（闸门 2）
 1. **重跑验证**：用与基线一致的命令（跨模块/高风险跑 `full_suite_command`，无单测的固件项目以构建命令为自动化基线；不用缓存；0 tests / 全 skip = `NOT_RUN`）。对比基线：新增失败或基线通过现失败 = `REGRESSION`，**必须修复，不可豁免**。
-2. **契约同步**：若状态机/错误码有增删改，**交付前同步更新 `ai-workflow/STATES.md` 与索引**（视为本次交付的一部分）。
+2. **契约同步**：若状态机/错误码有增删改，**交付前同步更新 `ai-workflow/STATES.md` 契约本体与索引**（需人工/仿真验收时索引先标 `待人工验收`，开发者回复“验收通过”后再标 `PASS`）。
 3. **自检**：逐行核对验收清单与影响面清单，标 §二 证据标签；`git diff --stat` 对照冻结范围，列出越界或测试/配置改动。
 4. **交付说明**（若建有 `task.md` 则同步）：
    - 验收与影响面逐条结果 + 证据（命令输出摘要/用例 ID）；
@@ -109,7 +109,7 @@ Step 5 交付核对         ══ 闸门 2：验收 + 顺手落盘 ══
 | 触发条件 | 读取 |
 |---|---|
 | 每个任务 | `ai-workflow/CORE.md`、`MEMORY.md`、`STATES.md` 索引、`pitfalls/` 命中项 |
-| 跨会话/长任务、高风险/无 Git、显式留档 | `ai-workflow/templates/task_template.md` |
+| R 轨 / 改 ≥3 文件 / 跨会话 / 无 Git / 显式留档 | `ai-workflow/templates/task_template.md` |
 | 高风险任务 / 无 Git 快照 | `ai-workflow/reference/high_risk.md` |
 | 测试结果有歧义（flaky/skip/用例改名/命令不一致） | `ai-workflow/reference/evidence.md` |
 | 熔断、回滚、放弃任务 | `ai-workflow/reference/recovery.md` |

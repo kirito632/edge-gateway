@@ -19,7 +19,6 @@
 - 恢复: `MQTT_EVENT_DISCONNECTED` / `MQTT_EVENT_ERROR` / `net_mqtt_set_sim_offline(true)` 立即调用 `abort_pending_puback()` 释放等待方；重连进入 `MQTT_EVENT_CONNECTED` 时自动 QoS1 续订 `s_cmd_topic`。
 - 跃迁: `IDLE` + `publish_qos1_sync` -> `IN_FLIGHT`；`IN_FLIGHT` + `MQTT_EVENT_PUBLISHED(msg_id匹配)` -> `IDLE`(`ESP_OK`)；`IN_FLIGHT` + `DISCONNECTED/SIM_OFFLINE` -> `IDLE`(`ESP_ERR_INVALID_STATE`)；`IN_FLIGHT` + `ERROR` -> `IDLE`(`ESP_FAIL`)；`IN_FLIGHT` + 超时 -> `IDLE`(`ESP_ERR_TIMEOUT`)
 - 错误码: `ESP_ERR_INVALID_ARG`: 空指针或 `timeout_ms==0`；`ESP_ERR_INVALID_STATE`: 未联网/模拟断网/等待期间断连；`ESP_ERR_TIMEOUT`: 获取锁或等待 PUBACK 超时；`ESP_FAIL`: `esp_mqtt_client_publish` 入队失败或 MQTT 错误
-- 最近验证: mqtt-qos1-cmd / 2026-11-23 / `idf.py build`
 
 ### 模块: `app_main` (MQTT 下行指令与补传闭环)
 - Owner: `main/app_main.c`（`s_cmd_queue` 深度 4，`mqtt_upload_task` Core 0 消费）
@@ -28,7 +27,6 @@
 - 恢复: 非法 JSON / 未知 `cmd` / 参数越界不崩溃，回传 `{"ok":false,"err":"..."}` 并写 `syslog`；`reboot` 先同步发回执再延迟 500ms 软重启。
 - 跃迁: `MQTT_EVENT_DATA` -> `s_cmd_queue` -> `handle_single_command` -> `publish_cmd_ack(CONFIG_GATEWAY_MQTT_ACK_TOPIC)`
 - 错误码: JSON 回执 `err` 字段：`invalid_json`、`missing_cmd`、`interval_out_of_range`、`invalid_relay_state`、`unknown_cmd` 或 Modbus `esp_err_to_name()`
-- 最近验证: mqtt-qos1-cmd / 2026-11-23 / `idf.py build`
 
 ## 登记模板（按需追加）
 
@@ -40,7 +38,6 @@
 - 恢复: [中断时如何还原]
 - 跃迁: `A` + [触发] -> `B`；`A` + [失败] -> `FAIL`(`ERR_XXX`)
 - 错误码: `ERR_XXX`: 触发条件；调用方/界面表现；日志级别
-- 最近验证: [task_id / 日期 / 用例ID]
 ```
 
 > 状态切片是实现依据，不是正确性证明；正确性仍由测试与运行证据证明。

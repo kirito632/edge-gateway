@@ -25,7 +25,6 @@ last_updated: 2026-11-23
   - `partitions.csv`：`factory`(2MB @ `0x10000`)、`cache`(1MB @ `0x210000`, `0x80`)、`syslog`(1MB @ `0x310000`, `0x81`)
   - Wokwi GPIO：ILI9341(`CS=10, RST=14, DC=9, MOSI=11, SCK=12, LED=8`)；按键(`NET=4, PAGE=5, UP=6, DN=7`)
 - 敏感文件：真实 Wi-Fi/MQTT 凭据（勿提交生产密钥）、`*.key`、`*.pem`
-- Day 0 验证记录：2026-11-23 完成配置核对；首次代码改动前以 `idf.py build` 建立编译基线
 
 ## 二、关键技术决策
 
