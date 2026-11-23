@@ -1,0 +1,93 @@
+#pragma once
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    GW_LOG_INFO = 0,
+    GW_LOG_WARN,
+    GW_LOG_ERROR,
+} gw_log_level_t;
+
+typedef struct {
+    gw_log_level_t level;
+    uint32_t       timestamp_ms;
+    char           msg[56];
+} edge_syslog_record_t;
+
+/**
+ * @brief Initialize Flash partitions (cache + syslog) and FreeRTOS mutexes.
+ */
+esp_err_t edge_storage_init(void);
+
+/**
+ * @brief Push a JSON telemetry payload into the offline Flash ring buffer.
+ */
+esp_err_t edge_cache_push(const char *json, size_t len);
+
+/**
+ * @brief Check whether there are unacknowledged cached entries waiting for upload.
+ */
+bool edge_cache_has_data(void);
+
+/**
+ * @brief Return number of pending unacknowledged records in the Flash cache partition.
+ */
+uint32_t edge_cache_pending_count(void);
+
+/**
+ * @brief Return cumulative count of records pushed to Flash cache since boot.
+ */
+uint32_t edge_cache_total_pushed(void);
+
+/**
+ * @brief Return cumulative count of cached records backfilled & acknowledged since boot.
+ */
+uint32_t edge_cache_total_drained(void);
+
+/**
+ * @brief Peek the oldest unacknowledged entry without erasing it.
+ */
+esp_err_t edge_cache_peek(char *out_json, size_t max_len, size_t *out_len);
+
+/**
+ * @brief Mark the oldest entry as sent via NOR Flash bit-clearing (logical delete).
+ */
+esp_err_t edge_cache_ack(void);
+
+/**
+ * @brief Append a structured log entry into the syslog Flash partition.
+ */
+esp_err_t edge_syslog_write(gw_log_level_t level, const char *msg);
+
+/**
+ * @brief Append a printf-formatted log entry into the syslog Flash partition.
+ */
+esp_err_t edge_syslog_writef(gw_log_level_t level, const char *fmt, ...);
+
+/**
+ * @brief Return total valid log entries currently stored in the syslog Flash partition.
+ */
+uint32_t edge_syslog_count(void);
+
+/**
+ * @brief Read syslog entries from Flash in reverse chronological order (newest first).
+ *
+ * @param skip_newest Number of newest entries to skip (scroll offset).
+ * @param out_records Destination array of records.
+ * @param max_count   Maximum number of records to read.
+ * @return Number of records actually read.
+ */
+size_t edge_syslog_read_reverse(uint32_t skip_newest,
+                                edge_syslog_record_t *out_records,
+                                size_t max_count);
+
+#ifdef __cplusplus
+}
+#endif

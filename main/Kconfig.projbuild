@@ -1,0 +1,119 @@
+menu "Edge Gateway Configuration"
+
+    config GATEWAY_SIMULATE_SENSOR
+        bool "Simulate Sensor Telemetry (SIMULATE_SENSOR)"
+        default y
+        help
+            Generate realistic synthetic temperature, humidity, and light telemetry
+            without requiring physical RS485 Modbus RTU slaves (ideal for Wokwi simulation).
+
+    config GATEWAY_WIFI_SSID
+        string "WiFi SSID"
+        default "Wokwi-GUEST"
+        help
+            Wi-Fi network SSID for the gateway to connect to.
+            Use "Wokwi-GUEST" (with empty password) for Wokwi simulation.
+
+    config GATEWAY_WIFI_PASSWORD
+        string "WiFi Password"
+        default ""
+        help
+            Wi-Fi network password. Leave empty for open networks such as Wokwi-GUEST.
+
+    config GATEWAY_MQTT_URI
+        string "MQTT Broker URI"
+        default "mqtt://broker.emqx.io:1883"
+        help
+            MQTT broker URI (e.g. mqtt://broker.emqx.io:1883 or mqtt://bemfa.com:9501).
+
+    config GATEWAY_MQTT_CLIENT_ID
+        string "MQTT Client ID / Bemfa UID"
+        default "esp32s3_edge_gw_wokwi_01"
+        help
+            MQTT Client ID (for Bemfa Cloud, set this to your private UID).
+
+    config GATEWAY_MQTT_TOPIC
+        string "MQTT Publish Topic"
+        default "esp32s3/edge_gateway/telemetry"
+        help
+            MQTT topic for uploading sensor telemetry JSON.
+
+    config GATEWAY_RS485_TX_PIN
+        int "RS485 UART TX GPIO"
+        default 17
+        help
+            GPIO connected to TTL-RS485 TXD (or DI).
+
+    config GATEWAY_RS485_RX_PIN
+        int "RS485 UART RX GPIO"
+        default 18
+        help
+            GPIO connected to TTL-RS485 RXD (or RO).
+
+    config GATEWAY_RS485_BAUD
+        int "RS485 Baud Rate"
+        default 9600
+        help
+            Modbus RTU baud rate (default 9600).
+
+    config GATEWAY_SIM_OFFLINE_SW_PIN
+        int "Simulated Network Disconnect Switch GPIO"
+        default 4
+        help
+            GPIO connected to the Wokwi slide switch (HIGH = Online, LOW = Simulated Offline).
+            Set to -1 to disable GPIO offline switch.
+
+    menu "LVGL Display & UI Configuration"
+
+        config GATEWAY_UI_ENABLE
+            bool "Enable ILI9341 LVGL Display UI"
+            default y
+            help
+                Initialize ILI9341 2.8-inch SPI display with LVGL + esp_lvgl_port.
+
+        config GATEWAY_LCD_MOSI_PIN
+            int "ILI9341 SPI MOSI GPIO"
+            default 11
+
+        config GATEWAY_LCD_SCLK_PIN
+            int "ILI9341 SPI SCLK GPIO"
+            default 12
+
+        config GATEWAY_LCD_CS_PIN
+            int "ILI9341 SPI CS GPIO"
+            default 10
+
+        config GATEWAY_LCD_DC_PIN
+            int "ILI9341 D/C GPIO"
+            default 9
+
+        config GATEWAY_LCD_RST_PIN
+            int "ILI9341 RST GPIO"
+            default 14
+
+        config GATEWAY_LCD_BL_PIN
+            int "ILI9341 Backlight LED GPIO"
+            default 8
+
+        config GATEWAY_BTN_PAGE_PIN
+            int "UI Button: Page Switch / Wake GPIO"
+            default 5
+
+        config GATEWAY_BTN_UP_PIN
+            int "UI Button: Syslog Scroll Up GPIO"
+            default 6
+
+        config GATEWAY_BTN_DOWN_PIN
+            int "UI Button: Syslog Scroll Down GPIO"
+            default 7
+
+        config GATEWAY_SCREEN_SLEEP_SEC
+            int "Idle Screen Sleep Timeout (seconds)"
+            default 10
+            range 5 300
+            help
+                Turn off screen automatically after this many seconds of button inactivity.
+
+    endmenu
+
+endmenu

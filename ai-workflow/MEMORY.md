@@ -1,0 +1,38 @@
+# 项目长期记忆 (MEMORY.md)
+
+> 每个任务 Step 1 必读，保持 **≤100 行**；一次性调试细节进 `pitfalls/`，模块状态契约进 `STATES.md`。
+
+```yaml
+status: initialized
+last_updated: 2026-11-23
+```
+
+## 一、Day 0 定标
+
+- 项目名：`esp32-s3-edge-gateway`
+- 语言与运行时：C (ESP-IDF v5.4, FreeRTOS, LVGL, ESP32-S3 8MB Flash + Octal PSRAM)
+- 宿主系统与 shell：Windows + PowerShell
+- 环境激活：`& "D:\Espressif\Initialize-Idf.ps1" -IdfId "esp-idf-026144417527726e07127a3d7f52a84c"`
+- 构建 / 冒烟基线：`idf.py build`（验证编译链接、零新增警告与分区/内存占用）
+- 全量测试命令：无宿主机单测；功能验证通过 Wokwi 仿真（`diagram.json` + `wokwi.toml`）人工观察串口日志与 ILI9341 界面
+- 模块布局：
+  - `main/app_main.c`：双核调度（Core 1 `sensor_poll`/UI，Core 0 `mqtt_upload`/补传）、队列解耦、TWDT(20s)
+  - `components/modbus_rtu/`：CRC16、RS485 收发与 `SIMULATE_SENSOR` 模拟采集
+  - `components/edge_storage/`：自定义 `cache`/`syslog` 分区环形缓存（CRC32、互斥锁、NOR 位清零删除、倒序日志）
+  - `components/net_mqtt/`：Wi-Fi STA 自动重连（默认 `Wokwi-GUEST`）与 `esp-mqtt`（`broker.emqx.io`）
+  - `components/gateway_ui/`：LVGL + `esp_lcd_ili9341` 主界面/日志页与 10s 空闲息屏
+- 硬件与分区约束：
+  - `partitions.csv`：`factory`(2MB @ `0x10000`)、`cache`(1MB @ `0x210000`, `0x80`)、`syslog`(1MB @ `0x310000`, `0x81`)
+  - Wokwi GPIO：ILI9341(`CS=10, RST=14, DC=9, MOSI=11, SCK=12, LED=8`)；按键(`NET=4, PAGE=5, UP=6, DN=7`)
+- 敏感文件：真实 Wi-Fi/MQTT 凭据（勿提交生产密钥）、`*.key`、`*.pem`
+- Day 0 验证记录：2026-11-23 完成配置核对；首次代码改动前以 `idf.py build` 建立编译基线
+
+## 二、关键技术决策
+
+- 2026-11-23：采用自定义 `cache`/`syslog` 原始 Flash 分区 + NOR 位清零逻辑删除，避免频繁擦除 —— `partitions.csv`, `components/edge_storage/`
+- 2026-11-23：PSRAM 启用 `CONFIG_SPIRAM_IGNORE_NOTFOUND=y`，兼容无 PSRAM 硬件降级 —— `sdkconfig.defaults`
+
+## 三、高频避坑
+
+- ⚠️ 修改 `sdkconfig.defaults` 后若已有 `sdkconfig`，需删除旧 `sdkconfig` 或用 `idf.py reconfigure` 才会生效 —— `#esp-idf`
+- ⚠️ 修改 `partitions.csv` 或 GPIO 映射属红线，须同步检查 `diagram.json` 与 `edge_storage` 偏移假设 —— `#hardware`

@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "author": "ESP32-S3 Edge Gateway",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "board-esp32-s3-devkitc-1",
+      "id": "esp",
+      "top": 0,
+      "left": 0,
+      "attrs": {
+        "flashSize": "8",
+        "psramSize": "8",
+        "psramType": "octal"
+      }
+    },
+    {
+      "type": "wokwi-ili9341",
+      "id": "lcd1",
+      "top": -60,
+      "left": 280,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn_net",
+      "top": 310,
+      "left": 220,
+      "attrs": {
+        "color": "red",
+        "key": "n",
+        "label": "NET OFF/ON"
+      }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn_page",
+      "top": 310,
+      "left": 325,
+      "attrs": {
+        "color": "blue",
+        "key": "p",
+        "label": "PAGE/WAKE"
+      }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn_up",
+      "top": 310,
+      "left": 430,
+      "attrs": {
+        "color": "green",
+        "key": "u",
+        "label": "LOG UP"
+      }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn_down",
+      "top": 310,
+      "left": 535,
+      "attrs": {
+        "color": "yellow",
+        "key": "d",
+        "label": "LOG DN"
+      }
+    }
+  ],
+  "connections": [
+    [ "esp:TX", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX", "$serialMonitor:TX", "", [] ],
+
+    [ "lcd1:VCC", "esp:5V", "red", [ "v20", "h-150" ] ],
+    [ "lcd1:GND", "esp:GND.1", "black", [ "v16", "h-140" ] ],
+    [ "lcd1:CS", "esp:10", "yellow", [ "v12", "h-130" ] ],
+    [ "lcd1:RST", "esp:14", "gray", [ "v24", "h-120" ] ],
+    [ "lcd1:D/C", "esp:9", "orange", [ "v28", "h-110" ] ],
+    [ "lcd1:MOSI", "esp:11", "purple", [ "v32", "h-100" ] ],
+    [ "lcd1:SCK", "esp:12", "blue", [ "v36", "h-90" ] ],
+    [ "lcd1:LED", "esp:8", "green", [ "v40", "h-80" ] ],
+
+    [ "btn_net:1.l", "esp:GND.2", "black", [ "h-10", "v-10" ] ],
+    [ "btn_net:2.l", "esp:4", "red", [ "v32", "h-250" ] ],
+
+    [ "btn_page:1.l", "esp:GND.2", "black", [ "h-10", "v-10" ] ],
+    [ "btn_page:2.l", "esp:5", "blue", [ "v40", "h-355" ] ],
+
+    [ "btn_up:1.l", "esp:GND.2", "black", [ "h-10", "v-10" ] ],
+    [ "btn_up:2.l", "esp:6", "green", [ "v48", "h-460" ] ],
+
+    [ "btn_down:1.l", "esp:GND.2", "black", [ "h-10", "v-10" ] ],
+    [ "btn_down:2.l", "esp:7", "gold", [ "v56", "h-565" ] ]
+  ],
+  "dependencies": {}
+}

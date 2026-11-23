@@ -1,0 +1,19 @@
+# ESP-IDF build & generated artifacts
+build/
+managed_components/
+sdkconfig
+sdkconfig.old
+
+# AI workflow task artifacts
+.ai-tasks/
+
+# Sensitive files
+.env*
+*.key
+*.pem
+secrets*
+
+# Editor / OS
+.vscode/*.log
+.DS_Store
+Thumbs.db
