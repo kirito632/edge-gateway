@@ -14,7 +14,7 @@ last_updated: 2026-11-23
 - 宿主系统与 shell：Windows + PowerShell
 - 环境激活：`& "D:\Espressif\Initialize-Idf.ps1" -IdfId "esp-idf-026144417527726e07127a3d7f52a84c"`
 - 构建 / 冒烟基线：`idf.py build`（验证编译链接、零新增警告与分区/内存占用）
-- 全量测试命令：无宿主机单测；功能验证通过 Wokwi 仿真（`diagram.json` + `wokwi.toml`）人工观察串口日志与 ILI9341 界面
+- 全量测试命令：`python -m unittest discover -s tests -v`（宿主机存储算法与 NOR Flash 边界单测）+ Wokwi 仿真（`diagram.json` + `wokwi.toml`）验证串口日志与 ILI9341 界面
 - 模块布局：
   - `main/app_main.c`：双核调度（Core 1 `sensor_poll`/UI，Core 0 `mqtt_upload`/补传）、队列解耦、TWDT(20s)
   - `components/modbus_rtu/`：CRC16、RS485 收发与 `SIMULATE_SENSOR` 模拟采集
@@ -31,6 +31,8 @@ last_updated: 2026-11-23
 - 2026-11-23：采用自定义 `cache`/`syslog` 原始 Flash 分区 + NOR 位清零逻辑删除，避免频繁擦除 —— `partitions.csv`, `components/edge_storage/`
 - 2026-11-23：PSRAM 启用 `CONFIG_SPIRAM_IGNORE_NOTFOUND=y`，兼容无 PSRAM 硬件降级 —— `sdkconfig.defaults`
 - 2026-11-23：MQTT 补传与遥测改用 `net_mqtt_publish_qos1_sync`（PUBACK 信号量 + `s_last_puback_msg_id` 防双核抢占竞态），仅收到 Broker PUBACK 后才 `edge_cache_ack()`；下行控制走 `s_cmd_queue` + 内置 `cJSON` 解耦并回传 `cmd_ack` —— `components/net_mqtt/`, `main/app_main.c`
+- 2026-11-23：采用存储分层架构：高频遥测/日志用自定义原始 Flash 环形分区（`cache`/`syslog`），低频运行参数（`poll_ms`/`relay`）存 NVS `"gw_cfg"` 命名空间，写入前比对变更按需 `nvs_commit` 降磨损 —— `components/edge_storage/`, `main/app_main.c`
+- 2026-11-23：`cache_entry_t` 升级 v2（`0x5A5AA5A6` + 单调 `seq_id`），全分区扫描按 `min_valid_seq`/`max_seq` 恢复队头与写指针，修复掉电回绕乱序与满队列判空，配套 `tests/test_cache_ring_recovery.py` 宿主机单测 —— `components/edge_storage/edge_storage.c`, `tests/`
 
 ## 三、高频避坑
 

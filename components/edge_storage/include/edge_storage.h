@@ -9,6 +9,15 @@
 extern "C" {
 #endif
 
+#define GW_CFG_POLL_INTERVAL_DEFAULT_MS 1000U
+#define GW_CFG_POLL_INTERVAL_MIN_MS     500U
+#define GW_CFG_POLL_INTERVAL_MAX_MS     60000U
+
+typedef struct {
+    uint32_t poll_interval_ms;
+    bool     relay_state;
+} gateway_config_t;
+
 typedef enum {
     GW_LOG_INFO = 0,
     GW_LOG_WARN,
@@ -22,9 +31,24 @@ typedef struct {
 } edge_syslog_record_t;
 
 /**
- * @brief Initialize Flash partitions (cache + syslog) and FreeRTOS mutexes.
+ * @brief Initialize NVS, Flash partitions (cache + syslog) and FreeRTOS mutexes.
  */
 esp_err_t edge_storage_init(void);
+
+/**
+ * @brief Load persistent gateway config from NVS (falls back to safe defaults on first boot).
+ */
+esp_err_t edge_config_load(gateway_config_t *out_cfg);
+
+/**
+ * @brief Persist gateway config to NVS (commits only when values change to minimize Flash wear).
+ */
+esp_err_t edge_config_save(const gateway_config_t *cfg);
+
+/**
+ * @brief Erase persisted config in NVS and optionally return factory defaults.
+ */
+esp_err_t edge_config_reset(gateway_config_t *out_defaults);
 
 /**
  * @brief Push a JSON telemetry payload into the offline Flash ring buffer.

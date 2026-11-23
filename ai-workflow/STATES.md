@@ -9,6 +9,8 @@
 |---|---|---|---|
 | `net_mqtt` (QoS1 PUBACK & 下行订阅) | `components/net_mqtt/net_mqtt.c` | mqtt-qos1-cmd / 2026-11-23 | `idf.py build` + Wokwi/MQTTX PASS |
 | `app_main` (MQTT 下行指令与补传闭环) | `main/app_main.c` | mqtt-qos1-cmd / 2026-11-23 | `idf.py build` + Wokwi/MQTTX PASS |
+| `edge_config` (NVS 参数持久化) | `components/edge_storage/edge_storage.c` | nvs-config / 2026-11-23 | `idf.py build` + Wokwi/MQTTX PASS |
+| `edge_cache` (NOR Flash 环形缓存 v2) | `components/edge_storage/edge_storage.c` | cache-wrap-fix / 2026-11-23 | `idf.py build` + `unittest` 6/6 PASS |
 
 ## 登记块
 
@@ -26,7 +28,23 @@
 - 并发/防重/取消/幂等: `on_mqtt_cmd` 回调非阻塞 `xQueueSend(..., 0)` 解耦，队满丢弃并记 `GW_LOG_WARN`；`sensor_poll_task` 按 ≤500ms 分片等待 `s_poll_interval_ms` 并喂狗。
 - 恢复: 非法 JSON / 未知 `cmd` / 参数越界不崩溃，回传 `{"ok":false,"err":"..."}` 并写 `syslog`；`reboot` 先同步发回执再延迟 500ms 软重启。
 - 跃迁: `MQTT_EVENT_DATA` -> `s_cmd_queue` -> `handle_single_command` -> `publish_cmd_ack(CONFIG_GATEWAY_MQTT_ACK_TOPIC)`
-- 错误码: JSON 回执 `err` 字段：`invalid_json`、`missing_cmd`、`interval_out_of_range`、`invalid_relay_state`、`unknown_cmd` 或 Modbus `esp_err_to_name()`
+- 错误码: JSON 回执 `err` 字段：`invalid_json`、`missing_cmd`、`interval_out_of_range`、`invalid_relay_state`、`unknown_cmd`、`nvs_save_failed` 或 Modbus `esp_err_to_name()`
+
+### 模块: `edge_config` (NVS 参数持久化)
+- Owner: `components/edge_storage/edge_storage.c`（NVS namespace `"gw_cfg"`，受 `s_flash_mutex` 保护）
+- States: `DEFAULTS`(首次启动/已执行 `factory_reset`) `PERSISTED`(已写入 NVS 并 `nvs_commit`)
+- 并发/防重/取消/幂等: `edge_storage_init()` 幂等初始化 NVS；`edge_config_save()` 仅在值发生变化时写入并提交，降低 Flash 磨损。
+- 恢复: `ESP_ERR_NVS_NO_FREE_PAGES`/`ESP_ERR_NVS_NEW_VERSION_FOUND` 自动擦除重建；`ESP_ERR_NVS_NOT_FOUND` 或非法范围自动回退默认值（`1000ms`、`relay=0`）。
+- 跃迁: `DEFAULTS` + `edge_config_save` -> `PERSISTED`；`PERSISTED` + `edge_config_reset` -> `DEFAULTS`
+- 错误码: `ESP_ERR_INVALID_ARG`(参数越界或空指针)、`ESP_ERR_INVALID_STATE`(未初始化)、底层 NVS 错误码；写失败时 `app_main` 返回 `cmd_ack` `err:"nvs_save_failed"` 并写 `GW_LOG_ERROR`
+
+### 模块: `edge_cache` (NOR Flash 环形缓存 v2)
+- Owner: `components/edge_storage/edge_storage.c`（自定义 `cache` 分区，`128B` 定长槽位，`s_flash_mutex` 保护）
+- States: `EMPTY`(`pending==0`) `ACTIVE`(`0 < pending < max_slots`) `FULL`(`pending == max_slots`，允许 `read_off == write_off`)
+- 并发/防重/取消/幂等: 全接口受 `s_flash_mutex` 保护；逻辑删除通过 NOR 1→0 位清零（`0x5A5AA5A6` → `0x5A5AA500`）避免擦除；判空以 `s_cache_pending_cnt == 0` 为唯一判据。
+- 恢复: `scan_cache_partition()` 全分区扫描有效/已发记录的 `seq_id`：`max_seq` 定位 `write_off = (max_seq_off + 128) % size`（遇半写脏槽则对齐到下一扇区），`min_valid_seq` 定位最老未补传队头 `read_off`，彻底解决掉电回绕乱序。
+- 跃迁: `EMPTY` + `push` -> `ACTIVE`；`ACTIVE` + 写满 -> `FULL`；`FULL` + `push` -> 擦除最老扇区并推进 `read_off`；`peek` 遇 `SENT` 自动跳过
+- 错误码: `ESP_ERR_NOT_FOUND`(队空)、`ESP_ERR_INVALID_CRC`(载荷 CRC 损坏并跳过)、`ESP_ERR_INVALID_STATE`(记录头非法并跳过)、`ESP_ERR_INVALID_ARG`(空指针/超长)
 
 ## 登记模板（按需追加）
 

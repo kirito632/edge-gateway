@@ -19,8 +19,8 @@
 
 static const char *TAG = "app_main";
 
-#define POLL_INTERVAL_MIN_MS  500U
-#define POLL_INTERVAL_MAX_MS  60000U
+#define POLL_INTERVAL_MIN_MS  GW_CFG_POLL_INTERVAL_MIN_MS
+#define POLL_INTERVAL_MAX_MS  GW_CFG_POLL_INTERVAL_MAX_MS
 #define RELAY_SLAVE_ADDR      0x01
 #define RELAY_REG_ADDR        0x0010
 
@@ -31,7 +31,16 @@ typedef struct {
 static QueueHandle_t    s_telemetry_queue  = NULL;
 static QueueHandle_t    s_cmd_queue        = NULL;
 static uint32_t         s_mqtt_pub_cnt     = 0;
-static volatile uint32_t s_poll_interval_ms = 1000U;
+static volatile uint32_t s_poll_interval_ms = GW_CFG_POLL_INTERVAL_DEFAULT_MS;
+
+static esp_err_t persist_current_config(void)
+{
+    gateway_config_t cfg = {
+        .poll_interval_ms = s_poll_interval_ms,
+        .relay_state      = modbus_get_relay_state(),
+    };
+    return edge_config_save(&cfg);
+}
 
 static void on_mqtt_cmd(const char *topic, const char *payload, size_t len)
 {
@@ -112,9 +121,16 @@ static void handle_single_command(const char *payload)
                 } else {
                     uint32_t new_ms = (uint32_t)val_item->valuedouble;
                     s_poll_interval_ms = new_ms;
-                    cJSON_AddBoolToObject(ack, "ok", true);
-                    cJSON_AddNumberToObject(ack, "value", (double)new_ms);
-                    edge_syslog_writef(GW_LOG_INFO, "CMD: interval=%lums", (unsigned long)new_ms);
+                    esp_err_t serr = persist_current_config();
+                    if (serr == ESP_OK) {
+                        cJSON_AddBoolToObject(ack, "ok", true);
+                        cJSON_AddNumberToObject(ack, "value", (double)new_ms);
+                        edge_syslog_writef(GW_LOG_INFO, "CMD: interval=%lums", (unsigned long)new_ms);
+                    } else {
+                        cJSON_AddBoolToObject(ack, "ok", false);
+                        cJSON_AddStringToObject(ack, "err", "nvs_save_failed");
+                        edge_syslog_writef(GW_LOG_ERROR, "NVS save err: %s", esp_err_to_name(serr));
+                    }
                 }
             } else if (strcmp(cmd, "set_relay") == 0) {
                 cJSON *st_item = cJSON_GetObjectItemCaseSensitive(root, "state");
@@ -134,16 +150,40 @@ static void handle_single_command(const char *payload)
                     esp_err_t werr = modbus_write_single_register(
                         RELAY_SLAVE_ADDR, RELAY_REG_ADDR, (uint16_t)target_state);
                     if (werr == ESP_OK) {
-                        cJSON_AddBoolToObject(ack, "ok", true);
-                        cJSON_AddNumberToObject(ack, "state", modbus_get_relay_state() ? 1 : 0);
-                        edge_syslog_writef(GW_LOG_INFO, "CMD: relay=%s",
-                                           modbus_get_relay_state() ? "ON" : "OFF");
+                        esp_err_t serr = persist_current_config();
+                        if (serr == ESP_OK) {
+                            cJSON_AddBoolToObject(ack, "ok", true);
+                            cJSON_AddNumberToObject(ack, "state", modbus_get_relay_state() ? 1 : 0);
+                            edge_syslog_writef(GW_LOG_INFO, "CMD: relay=%s",
+                                               modbus_get_relay_state() ? "ON" : "OFF");
+                        } else {
+                            cJSON_AddBoolToObject(ack, "ok", false);
+                            cJSON_AddStringToObject(ack, "err", "nvs_save_failed");
+                            edge_syslog_writef(GW_LOG_ERROR, "NVS save err: %s",
+                                               esp_err_to_name(serr));
+                        }
                     } else {
                         cJSON_AddBoolToObject(ack, "ok", false);
                         cJSON_AddStringToObject(ack, "err", esp_err_to_name(werr));
                         edge_syslog_writef(GW_LOG_WARN, "CMD: relay fail (%s)",
                                            esp_err_to_name(werr));
                     }
+                }
+            } else if (strcmp(cmd, "factory_reset") == 0) {
+                gateway_config_t def_cfg;
+                esp_err_t rerr = edge_config_reset(&def_cfg);
+                if (rerr == ESP_OK) {
+                    s_poll_interval_ms = def_cfg.poll_interval_ms;
+                    (void)modbus_write_single_register(
+                        RELAY_SLAVE_ADDR, RELAY_REG_ADDR, def_cfg.relay_state ? 1 : 0);
+                    cJSON_AddBoolToObject(ack, "ok", true);
+                    cJSON_AddNumberToObject(ack, "interval_ms", (double)s_poll_interval_ms);
+                    cJSON_AddNumberToObject(ack, "relay", modbus_get_relay_state() ? 1 : 0);
+                    edge_syslog_write(GW_LOG_WARN, "CMD: factory_reset");
+                } else {
+                    cJSON_AddBoolToObject(ack, "ok", false);
+                    cJSON_AddStringToObject(ack, "err", esp_err_to_name(rerr));
+                    edge_syslog_writef(GW_LOG_ERROR, "NVS reset err: %s", esp_err_to_name(rerr));
                 }
             } else if (strcmp(cmd, "get_status") == 0) {
                 cJSON_AddBoolToObject(ack, "ok", true);
@@ -351,6 +391,17 @@ void app_main(void)
                                     CONFIG_GATEWAY_RS485_TX_PIN,
                                     CONFIG_GATEWAY_RS485_RX_PIN,
                                     CONFIG_GATEWAY_RS485_BAUD));
+
+    gateway_config_t cfg;
+    if (edge_config_load(&cfg) == ESP_OK) {
+        s_poll_interval_ms = cfg.poll_interval_ms;
+        if (cfg.relay_state) {
+            (void)modbus_write_single_register(RELAY_SLAVE_ADDR, RELAY_REG_ADDR, 1);
+        }
+        edge_syslog_writef(GW_LOG_INFO, "CFG: %lums relay=%d",
+                           (unsigned long)s_poll_interval_ms,
+                           modbus_get_relay_state() ? 1 : 0);
+    }
 
 #if !CONFIG_GATEWAY_UI_ENABLE && (CONFIG_GATEWAY_SIM_OFFLINE_SW_PIN >= 0)
     gpio_config_t sw_cfg = {
