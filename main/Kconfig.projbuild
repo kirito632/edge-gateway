@@ -135,4 +135,29 @@ menu "Edge Gateway Configuration"
 
     endmenu
 
+    menu "OTA Upgrade & Rollback Configuration"
+
+        config GATEWAY_OTA_SELF_TEST_TIMEOUT_S
+            int "OTA Boot Self-Test Timeout (seconds)"
+            default 60
+            range 15 300
+            help
+                Maximum time after booting a PENDING_VERIFY OTA image to wait for
+                core tasks and Wi-Fi readiness before triggering automatic rollback.
+
+        config GATEWAY_OTA_HTTP_TIMEOUT_MS
+            int "OTA HTTP/HTTPS Network Timeout (ms)"
+            default 10000
+            range 3000 60000
+            help
+                Network read/connect timeout for HTTP/HTTPS OTA firmware downloads.
+
+        config GATEWAY_OTA_DEFAULT_URL
+            string "Default OTA Firmware URL (optional)"
+            default ""
+            help
+                Optional fallback firmware URL used when an MQTT 'ota' command omits the 'url' field.
+
+    endmenu
+
 endmenu

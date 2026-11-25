@@ -14,6 +14,7 @@
 
 #include "modbus_rtu.h"
 #include "edge_storage.h"
+#include "edge_ota.h"
 #include "net_mqtt.h"
 #include "gateway_ui.h"
 
@@ -25,13 +26,17 @@ static const char *TAG = "app_main";
 #define RELAY_REG_ADDR        0x0010
 
 typedef struct {
-    char payload[256];
+    char payload[384];
 } mqtt_cmd_msg_t;
 
-static QueueHandle_t    s_telemetry_queue  = NULL;
-static QueueHandle_t    s_cmd_queue        = NULL;
-static uint32_t         s_mqtt_pub_cnt     = 0;
-static volatile uint32_t s_poll_interval_ms = GW_CFG_POLL_INTERVAL_DEFAULT_MS;
+static QueueHandle_t     s_telemetry_queue   = NULL;
+static QueueHandle_t     s_cmd_queue         = NULL;
+static uint32_t          s_mqtt_pub_cnt      = 0;
+static volatile uint32_t s_poll_interval_ms  = GW_CFG_POLL_INTERVAL_DEFAULT_MS;
+static volatile bool     s_sensor_task_alive = false;
+static volatile bool     s_mqtt_task_alive   = false;
+static bool              s_ota_self_test_done = false;
+static int64_t           s_boot_time_us      = 0;
 
 static esp_err_t persist_current_config(void)
 {
@@ -71,6 +76,66 @@ static void publish_cmd_ack(const char *ack_json)
     }
 }
 
+static void on_ota_done(esp_err_t result, const char *new_version,
+                        const char *err_msg, void *user_ctx)
+{
+    (void)user_ctx;
+    cJSON *ack = cJSON_CreateObject();
+    if (!ack) {
+        return;
+    }
+    cJSON_AddStringToObject(ack, "cmd", "ota_result");
+    cJSON_AddBoolToObject(ack, "ok", result == ESP_OK);
+    if (new_version && new_version[0] != '\0') {
+        cJSON_AddStringToObject(ack, "new_ver", new_version);
+    }
+    if (result == ESP_OK) {
+        cJSON_AddStringToObject(ack, "status", "rebooting");
+    } else {
+        cJSON_AddStringToObject(ack, "err", err_msg ? err_msg : esp_err_to_name(result));
+    }
+
+    char *ack_str = cJSON_PrintUnformatted(ack);
+    if (ack_str) {
+        publish_cmd_ack(ack_str);
+        cJSON_free(ack_str);
+    }
+    cJSON_Delete(ack);
+}
+
+static void check_ota_self_test(void)
+{
+    if (s_ota_self_test_done) {
+        return;
+    }
+    if (!edge_ota_is_pending_verify()) {
+        s_ota_self_test_done = true;
+        return;
+    }
+
+    if (s_sensor_task_alive && s_mqtt_task_alive && net_mqtt_is_wifi_connected()) {
+        if (edge_ota_confirm_valid() == ESP_OK) {
+            s_ota_self_test_done = true;
+        }
+        return;
+    }
+
+    int64_t elapsed_us = esp_timer_get_time() - s_boot_time_us;
+    int64_t timeout_us = (int64_t)CONFIG_GATEWAY_OTA_SELF_TEST_TIMEOUT_S * 1000000LL;
+    if (elapsed_us >= timeout_us) {
+        ESP_LOGE(TAG, "OTA self-test timed out (%ds): sensor=%d mqtt_task=%d wifi=%d",
+                 CONFIG_GATEWAY_OTA_SELF_TEST_TIMEOUT_S,
+                 s_sensor_task_alive ? 1 : 0,
+                 s_mqtt_task_alive ? 1 : 0,
+                 net_mqtt_is_wifi_connected() ? 1 : 0);
+        esp_err_t rerr = edge_ota_rollback_and_reboot("self-test timeout");
+        if (rerr != ESP_OK) {
+            /* Prevent tight log loop if no valid rollback partition exists */
+            s_ota_self_test_done = true;
+        }
+    }
+}
+
 static void handle_single_command(const char *payload)
 {
     ESP_LOGI(TAG, "[Core %d] Received CMD: %s", xPortGetCoreID(), payload);
@@ -94,7 +159,8 @@ static void handle_single_command(const char *payload)
     }
     cJSON_AddStringToObject(ack, "req_id", req_id_buf);
 
-    bool trigger_reboot = false;
+    bool trigger_reboot   = false;
+    bool trigger_rollback = false;
 
     if (!root || !cJSON_IsObject(root)) {
         cJSON_AddBoolToObject(ack, "ok", false);
@@ -186,7 +252,13 @@ static void handle_single_command(const char *payload)
                     edge_syslog_writef(GW_LOG_ERROR, "NVS reset err: %s", esp_err_to_name(rerr));
                 }
             } else if (strcmp(cmd, "get_status") == 0) {
+                edge_ota_info_t ota_info;
+                edge_ota_get_info(&ota_info);
                 cJSON_AddBoolToObject(ack, "ok", true);
+                cJSON_AddStringToObject(ack, "fw_ver", ota_info.fw_version);
+                cJSON_AddStringToObject(ack, "partition", ota_info.partition_label);
+                cJSON_AddStringToObject(ack, "ota_state", ota_info.ota_state_str);
+                cJSON_AddBoolToObject(ack, "rollback_possible", ota_info.rollback_available);
                 cJSON_AddNumberToObject(ack, "interval_ms", (double)s_poll_interval_ms);
                 cJSON_AddNumberToObject(ack, "relay", modbus_get_relay_state() ? 1 : 0);
                 cJSON_AddNumberToObject(ack, "cache_pending", (double)edge_cache_pending_count());
@@ -194,6 +266,55 @@ static void handle_single_command(const char *payload)
                 cJSON_AddNumberToObject(ack, "free_heap", (double)esp_get_free_heap_size());
                 cJSON_AddNumberToObject(ack, "uptime_s", (double)(esp_timer_get_time() / 1000000ULL));
                 edge_syslog_write(GW_LOG_INFO, "CMD: get_status");
+            } else if (strcmp(cmd, "ota") == 0) {
+                cJSON *url_item   = cJSON_GetObjectItemCaseSensitive(root, "url");
+                cJSON *force_item = cJSON_GetObjectItemCaseSensitive(root, "force");
+                const char *url = (cJSON_IsString(url_item) && url_item->valuestring &&
+                                   url_item->valuestring[0] != '\0')
+                                      ? url_item->valuestring
+                                      : CONFIG_GATEWAY_OTA_DEFAULT_URL;
+                bool force = cJSON_IsBool(force_item) && cJSON_IsTrue(force_item);
+                if (!url || url[0] == '\0') {
+                    cJSON_AddBoolToObject(ack, "ok", false);
+                    cJSON_AddStringToObject(ack, "err", "missing_url");
+                    edge_syslog_write(GW_LOG_WARN, "CMD err: ota missing_url");
+                } else {
+                    char target_part[17] = {0};
+                    esp_err_t oerr = edge_ota_start_async(
+                        url, force, CONFIG_GATEWAY_OTA_HTTP_TIMEOUT_MS,
+                        on_ota_done, NULL, target_part, sizeof(target_part));
+                    if (oerr == ESP_OK) {
+                        cJSON_AddBoolToObject(ack, "ok", true);
+                        cJSON_AddStringToObject(ack, "status", "started");
+                        cJSON_AddStringToObject(ack, "target_partition", target_part);
+                        edge_syslog_writef(GW_LOG_INFO, "CMD: ota -> %s", target_part);
+                    } else if (oerr == ESP_ERR_INVALID_ARG) {
+                        cJSON_AddBoolToObject(ack, "ok", false);
+                        cJSON_AddStringToObject(ack, "err", "invalid_url");
+                        edge_syslog_write(GW_LOG_WARN, "CMD err: ota invalid_url");
+                    } else if (oerr == ESP_ERR_INVALID_STATE) {
+                        cJSON_AddBoolToObject(ack, "ok", false);
+                        cJSON_AddStringToObject(ack, "err", "ota_busy");
+                        edge_syslog_write(GW_LOG_WARN, "CMD err: ota_busy");
+                    } else {
+                        cJSON_AddBoolToObject(ack, "ok", false);
+                        cJSON_AddStringToObject(ack, "err", "ota_start_failed");
+                        edge_syslog_writef(GW_LOG_ERROR, "OTA start err: %s", esp_err_to_name(oerr));
+                    }
+                }
+            } else if (strcmp(cmd, "rollback") == 0) {
+                edge_ota_info_t ota_info;
+                edge_ota_get_info(&ota_info);
+                if (!ota_info.rollback_available) {
+                    cJSON_AddBoolToObject(ack, "ok", false);
+                    cJSON_AddStringToObject(ack, "err", "no_rollback_partition");
+                    edge_syslog_write(GW_LOG_WARN, "CMD err: no rollback slot");
+                } else {
+                    cJSON_AddBoolToObject(ack, "ok", true);
+                    cJSON_AddStringToObject(ack, "status", "rolling_back");
+                    edge_syslog_write(GW_LOG_WARN, "CMD: rollback");
+                    trigger_rollback = true;
+                }
             } else if (strcmp(cmd, "reboot") == 0) {
                 cJSON_AddBoolToObject(ack, "ok", true);
                 edge_syslog_write(GW_LOG_WARN, "CMD: reboot");
@@ -216,7 +337,11 @@ static void handle_single_command(const char *payload)
         cJSON_Delete(root);
     }
 
-    if (trigger_reboot) {
+    if (trigger_rollback) {
+        ESP_LOGW(TAG, "Rolling back firmware on remote MQTT command...");
+        vTaskDelay(pdMS_TO_TICKS(500));
+        (void)edge_ota_rollback_and_reboot("remote cmd");
+    } else if (trigger_reboot) {
         ESP_LOGW(TAG, "Rebooting gateway on remote MQTT command...");
         vTaskDelay(pdMS_TO_TICKS(500));
         esp_restart();
@@ -260,6 +385,7 @@ static void sensor_poll_task(void *arg)
     while (1) {
         esp_task_wdt_reset();
         modbus_poll_all(&telemetry);
+        s_sensor_task_alive = true;
         ESP_LOGI(TAG, "[Core %d] Sample: temp=%.1fC humi=%.1f%% light=%.0flx relay=%d",
                  xPortGetCoreID(), telemetry.temperature, telemetry.humidity,
                  telemetry.light_lux, modbus_get_relay_state() ? 1 : 0);
@@ -290,6 +416,8 @@ static void mqtt_upload_task(void *arg)
 
     while (1) {
         esp_task_wdt_reset();
+        s_mqtt_task_alive = true;
+        check_ota_self_test();
         process_pending_commands();
 
 #if !CONFIG_GATEWAY_UI_ENABLE && (CONFIG_GATEWAY_SIM_OFFLINE_SW_PIN >= 0)
@@ -380,12 +508,21 @@ static void mqtt_upload_task(void *arg)
 
 void app_main(void)
 {
+    s_boot_time_us = esp_timer_get_time();
+
     ESP_LOGI(TAG, "==============================================");
     ESP_LOGI(TAG, " ESP32-S3 Industrial Edge Gateway Starting...");
     ESP_LOGI(TAG, "==============================================");
 
     ESP_ERROR_CHECK(edge_storage_init());
-    edge_syslog_write(GW_LOG_INFO, "Gateway boot");
+
+    edge_ota_info_t ota_info;
+    edge_ota_get_info(&ota_info);
+    ESP_LOGI(TAG, "Firmware: v%s | Partition: %s | OTA state: %s | Rollback: %s",
+             ota_info.fw_version, ota_info.partition_label,
+             ota_info.ota_state_str, ota_info.rollback_available ? "available" : "none");
+    edge_syslog_writef(GW_LOG_INFO, "Boot %s v%s (%s)",
+                       ota_info.partition_label, ota_info.fw_version, ota_info.ota_state_str);
 
     ESP_ERROR_CHECK(modbus_rtu_init(UART_NUM_1,
                                     CONFIG_GATEWAY_RS485_TX_PIN,
