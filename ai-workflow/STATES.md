@@ -1,17 +1,18 @@
-# 项目状态机与契约库 (STATES.md) v4.0
+# 项目状态机与契约库 (STATES.md) v4.4
 
 > Step 1 只读下方索引，命中模块再读对应登记块。只记录本项目真实存在的状态机、生命周期、错误码、跨模块契约。复杂模式参考 `examples/STATES_EXAMPLE.md`（范例，非本项目契约）。
-> 状态/错误码增删改名或语义变化时，必须同步更新本文件与索引，否则视为交付未完成。
+> 状态/错误码增删改名或语义变化时，本文件登记块与索引**与代码同一批修改**（CORE Step 4.2），否则交付阻断。
+> 契约的正确性由“守护测试 / 验证方式”证明，本文件不单独标注 PASS；新增契约须同时指明守护测试，没有自动化测试则明确标“无自动化（需手工验收）”。
 
 ## 索引
 
-| 模块 | 状态所有者 | 任务/日期 | 最近验证 |
+| 模块 | 状态所有者 | 守护测试 / 验证方式 | 最近变更 |
 |---|---|---|---|
-| `net_mqtt` (QoS1 PUBACK & 下行订阅) | `components/net_mqtt/net_mqtt.c` | mqtt-qos1-cmd / 2026-11-23 | `idf.py build` + Wokwi/MQTTX PASS |
-| `app_main` (MQTT 下行指令、补传闭环与 OTA 自检) | `main/app_main.c` | dual-ota-rollback / 2026-11-25 | `idf.py build` + Wokwi CLI/MQTT PASS |
-| `edge_config` (NVS 参数持久化) | `components/edge_storage/edge_storage.c` | nvs-config / 2026-11-23 | `idf.py build` + Wokwi/MQTTX PASS |
-| `edge_cache` (NOR Flash 环形缓存 v2) | `components/edge_storage/edge_storage.c` | cache-wrap-fix / 2026-11-23 | `idf.py build` + `unittest` 6/6 PASS |
-| `edge_ota` (双分区 OTA 与防变砖回滚) | `components/edge_ota/edge_ota.c` | dual-ota-rollback / 2026-11-25 | `idf.py build` + Wokwi CLI/MQTT PASS |
+| `net_mqtt` (QoS1 PUBACK & 下行订阅) | `components/net_mqtt/net_mqtt.c` | 无自动化（`idf.py build` + Wokwi/MQTTX 手工验收） | mqtt-qos1-cmd / 2026-11-23 |
+| `app_main` (MQTT 下行指令、补传闭环与 OTA 自检) | `main/app_main.c` | 无自动化（`idf.py build` + Wokwi/MQTT 手工验收） | dual-ota-rollback / 2026-11-25 |
+| `edge_config` (NVS 参数持久化) | `components/edge_storage/edge_storage.c` | 无自动化（`idf.py build` + Wokwi/MQTTX 手工验收） | nvs-config / 2026-11-23 |
+| `edge_cache` (NOR Flash 环形缓存 v2) | `components/edge_storage/edge_storage.c` | `tests/test_cache_ring_recovery.py`（宿主机 `unittest`） | cache-wrap-fix / 2026-11-23 |
+| `edge_ota` (双分区 OTA 与防变砖回滚) | `components/edge_ota/edge_ota.c` | 无自动化（`idf.py build` + Wokwi/MQTT 手工验收） | dual-ota-rollback / 2026-11-25 |
 
 ## 登记块
 
