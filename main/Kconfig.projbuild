@@ -81,6 +81,14 @@ menu "Edge Gateway Configuration"
         help
             Modbus RTU baud rate (default 9600).
 
+    config GATEWAY_RS485_DE_PIN
+        int "RS485 DE/RE Direction Control GPIO (-1 to disable)"
+        default -1
+        range -1 48
+        help
+            GPIO connected to RS485 transceiver DE/RE (RTS) for half-duplex direction control.
+            Set to -1 to keep normal UART mode (default for Wokwi simulation and auto-direction modules).
+
     config GATEWAY_SIM_OFFLINE_SW_PIN
         int "Simulated Network Disconnect Switch GPIO"
         default 4

@@ -41,8 +41,8 @@
       - 集中运行宿主机 Python + C 编译单测套件与 `idf.py build`，记录当前固件体积、启动扫描与缓存模型初始基线。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
 
-- [ ] 2. 双核总线并发安全、RS485 半双工与确定性采样加固 (`M2`: `G2`)
-  - [ ] 2.1 修复双核 Modbus UART 并发竞态并补齐 RS485 方向控制与异常帧解析 ([design.md §2.2, §3](design.md))
+- [x] 2. 双核总线并发安全、RS485 半双工与确定性采样加固 (`M2`: `G2`)
+  - [x] 2.1 修复双核 Modbus UART 并发竞态并补齐 RS485 方向控制与异常帧解析 ([design.md §2.2, §3](design.md))
     - Meta: `Track: R | Redlines: #5, #6 | Verify: full | Depends on: 1.3`
     - Files: `components/modbus_rtu/include/modbus_rtu.h`, `components/modbus_rtu/modbus_rtu.c`, `main/Kconfig.projbuild`, `main/app_main.c`, `tests/test_modbus_protocol.py` (sync: `ai-workflow/STATES.md`, `sdkconfig.defaults`, `diagram.json`)
     - Spec:
@@ -52,7 +52,7 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: 在 2.3 Checkpoint 验证 Wokwi 模拟模式回归及 `set_relay` 高频并发压测；真机 MAX485 收发方向切换按需实测
 
-  - [ ] 2.2 消除采样周期累积漂移并修复断网 PUBACK 唤醒与落盘吞错 ([design.md §2.2](design.md))
+  - [x] 2.2 消除采样周期累积漂移并修复断网 PUBACK 唤醒与落盘吞错 ([design.md §2.2](design.md))
     - Meta: `Track: R | Redlines: #6 | Verify: full | Depends on: 2.1`
     - Files: `main/app_main.c`, `components/net_mqtt/net_mqtt.c` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -62,7 +62,7 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: 在 2.3 Checkpoint 通过 Wokwi 模拟断网按键与采样时间戳序列验证唤醒延迟与周期稳定性
 
-  - [ ] 2.3 Checkpoint — M2 并发、采样节拍与断网恢复联调收口
+  - [x] 2.3 Checkpoint — M2 并发、采样节拍与断网恢复联调收口
     - Meta: `Track: N | Redlines: none | Verify: full | Depends on: 2.1, 2.2`
     - Files: none
     - Spec:

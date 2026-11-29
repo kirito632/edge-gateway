@@ -44,6 +44,7 @@ static QueueHandle_t     s_history_queue     = NULL;
 static QueueHandle_t     s_cmd_queue         = NULL;
 static uint32_t          s_telemetry_seq     = 0;
 static uint32_t          s_mqtt_pub_cnt      = 0;
+static volatile uint32_t s_cache_drop_cnt    = 0;
 static volatile uint32_t s_poll_interval_ms  = GW_CFG_POLL_INTERVAL_DEFAULT_MS;
 static volatile bool     s_sensor_task_alive = false;
 static volatile bool     s_mqtt_task_alive   = false;
@@ -409,6 +410,7 @@ static void sensor_poll_task(void *arg)
     ESP_LOGI(TAG, "sensor_poll_task started on Core %d", xPortGetCoreID());
 
     gateway_telemetry_t telemetry = {0};
+    TickType_t cycle_start = xTaskGetTickCount();
 
     while (1) {
         esp_task_wdt_reset();
@@ -435,20 +437,32 @@ static void sensor_poll_task(void *arg)
 
         /* History channel: bounded FIFO queue (non-blocking to protect Core 1 cadence) */
         if (xQueueSend(s_history_queue, &rec, 0) != pdTRUE) {
-            ESP_LOGW(TAG, "[Core %d] History queue full, dropping boot=%lu seq=%lu",
-                     xPortGetCoreID(), (unsigned long)rec.boot_id, (unsigned long)rec.seq);
+            s_cache_drop_cnt++;
+            ESP_LOGW(TAG, "[Core %d] History queue full, dropping boot=%lu seq=%lu (drops=%lu)",
+                     xPortGetCoreID(), (unsigned long)rec.boot_id, (unsigned long)rec.seq,
+                     (unsigned long)s_cache_drop_cnt);
             edge_syslog_write(GW_LOG_WARN, "History queue full");
         }
 
         push_ui_snapshot(&telemetry);
 
-        /* Sleep in <=500ms slices so dynamic interval updates & TWDT resets stay responsive */
-        uint32_t elapsed = 0;
-        while (elapsed < s_poll_interval_ms) {
-            uint32_t remain = s_poll_interval_ms - elapsed;
-            uint32_t step   = (remain > 500U) ? 500U : remain;
-            vTaskDelay(pdMS_TO_TICKS(step));
-            elapsed += step;
+        /* Absolute-deadline sleep in <=500ms slices: eliminates poll-duration drift
+         * while responding immediately if s_poll_interval_ms is dynamically reduced. */
+        while (1) {
+            TickType_t now = xTaskGetTickCount();
+            TickType_t interval_ticks = pdMS_TO_TICKS(s_poll_interval_ms);
+            if (interval_ticks == 0) {
+                interval_ticks = 1;
+            }
+            TickType_t target = cycle_start + interval_ticks;
+            int32_t diff = (int32_t)(target - now);
+            if (diff <= 0) {
+                cycle_start = ((-diff) > (int32_t)interval_ticks) ? now : target;
+                break;
+            }
+            TickType_t max_slice = pdMS_TO_TICKS(500);
+            TickType_t step = ((TickType_t)diff > max_slice) ? max_slice : (TickType_t)diff;
+            vTaskDelay(step);
             esp_task_wdt_reset();
         }
     }
@@ -539,10 +553,19 @@ static void mqtt_upload_task(void *arg)
                     ESP_LOGI(TAG, "[Core %d] History MQTT PUBACK OK (#%lu): %s",
                              xPortGetCoreID(), (unsigned long)s_mqtt_pub_cnt, json_buf);
                 } else {
-                    edge_cache_push(json_buf, (size_t)len);
-                    ESP_LOGW(TAG, "[Core %d] History PUBACK failed (%s) -> Flash FIFO (pending=%lu)",
-                             xPortGetCoreID(), esp_err_to_name(pub_err),
-                             (unsigned long)edge_cache_pending_count());
+                    esp_err_t push_err = edge_cache_push(json_buf, (size_t)len);
+                    if (push_err == ESP_OK) {
+                        ESP_LOGW(TAG, "[Core %d] History PUBACK failed (%s) -> Flash FIFO (pending=%lu)",
+                                 xPortGetCoreID(), esp_err_to_name(pub_err),
+                                 (unsigned long)edge_cache_pending_count());
+                    } else {
+                        s_cache_drop_cnt++;
+                        ESP_LOGE(TAG, "[Core %d] History PUBACK failed (%s) & Flash push failed (%s, drops=%lu)",
+                                 xPortGetCoreID(), esp_err_to_name(pub_err),
+                                 esp_err_to_name(push_err), (unsigned long)s_cache_drop_cnt);
+                        edge_syslog_writef(GW_LOG_ERROR, "Cache push fail (%s)",
+                                           esp_err_to_name(push_err));
+                    }
                 }
             } else {
                 /* Offline OR backlog pending: append to Flash tail to preserve strict history FIFO */
@@ -557,8 +580,12 @@ static void mqtt_upload_task(void *arg)
                         was_offline_caching = true;
                     }
                 } else {
-                    ESP_LOGE(TAG, "[Core %d] Flash cache push failed: %s",
-                             xPortGetCoreID(), esp_err_to_name(push_err));
+                    s_cache_drop_cnt++;
+                    ESP_LOGE(TAG, "[Core %d] Flash cache push failed: %s (drops=%lu)",
+                             xPortGetCoreID(), esp_err_to_name(push_err),
+                             (unsigned long)s_cache_drop_cnt);
+                    edge_syslog_writef(GW_LOG_ERROR, "Cache push fail (%s)",
+                                       esp_err_to_name(push_err));
                 }
             }
 

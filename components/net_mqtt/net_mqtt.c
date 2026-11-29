@@ -155,6 +155,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         bool was_connected = s_wifi_connected;
         s_wifi_connected = false;
         s_mqtt_connected = false;
+        abort_pending_puback(ESP_ERR_INVALID_STATE);
         strncpy(s_ip_str, "0.0.0.0", sizeof(s_ip_str) - 1);
         if (was_connected && !s_sim_offline) {
             edge_syslog_write(GW_LOG_WARN, "Wi-Fi lost, retrying");

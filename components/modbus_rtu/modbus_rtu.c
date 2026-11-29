@@ -4,14 +4,22 @@
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
 #include <math.h>
 #include <string.h>
 
+#ifndef CONFIG_GATEWAY_RS485_DE_PIN
+#define CONFIG_GATEWAY_RS485_DE_PIN (-1)
+#endif
+
+#define MODBUS_BUS_LOCK_TIMEOUT_MS 1000U
+
 static const char *TAG = "modbus_rtu";
 static int s_uart_num = UART_NUM_1;
 static volatile bool s_relay_state = false;
+static SemaphoreHandle_t s_bus_mutex = NULL;
 
 /* Precomputed Modbus CRC-16 (polynomial 0x8005, reflected 0xA001) lookup tables */
 static const uint8_t s_crc_hi[256] = {
@@ -92,6 +100,12 @@ uint16_t modbus_crc16(const uint8_t *data, size_t len)
 esp_err_t modbus_rtu_init(int uart_num, int tx_pin, int rx_pin, int baud_rate)
 {
     s_uart_num = uart_num;
+    if (!s_bus_mutex) {
+        s_bus_mutex = xSemaphoreCreateMutex();
+        if (!s_bus_mutex) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
 #if defined(CONFIG_GATEWAY_SIMULATE_SENSOR) || defined(SIMULATE_SENSOR)
     (void)tx_pin;
     (void)rx_pin;
@@ -114,11 +128,17 @@ esp_err_t modbus_rtu_init(int uart_num, int tx_pin, int rx_pin, int baud_rate)
     err = uart_param_config(s_uart_num, &uart_cfg);
     if (err != ESP_OK) return err;
 
-    err = uart_set_pin(s_uart_num, tx_pin, rx_pin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    int rts_pin = (CONFIG_GATEWAY_RS485_DE_PIN >= 0) ? CONFIG_GATEWAY_RS485_DE_PIN : UART_PIN_NO_CHANGE;
+    err = uart_set_pin(s_uart_num, tx_pin, rx_pin, rts_pin, UART_PIN_NO_CHANGE);
     if (err != ESP_OK) return err;
 
-    ESP_LOGI(TAG, "Modbus RTU initialized on UART%d (TX=%d, RX=%d, baud=%d)",
-             s_uart_num, tx_pin, rx_pin, baud_rate);
+    if (CONFIG_GATEWAY_RS485_DE_PIN >= 0) {
+        err = uart_set_mode(s_uart_num, UART_MODE_RS485_HALF_DUPLEX);
+        if (err != ESP_OK) return err;
+    }
+
+    ESP_LOGI(TAG, "Modbus RTU initialized on UART%d (TX=%d, RX=%d, DE=%d, baud=%d)",
+             s_uart_num, tx_pin, rx_pin, CONFIG_GATEWAY_RS485_DE_PIN, baud_rate);
     return ESP_OK;
 #endif
 }
@@ -142,31 +162,70 @@ esp_err_t modbus_read_registers(uint8_t addr, uint8_t func, uint16_t reg_start,
     tx[6] = crc & 0xFF;
     tx[7] = (crc >> 8) & 0xFF;
 
+    if (s_bus_mutex && xSemaphoreTake(s_bus_mutex, pdMS_TO_TICKS(MODBUS_BUS_LOCK_TIMEOUT_MS)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    esp_err_t err = ESP_OK;
     uart_flush_input(s_uart_num);
     uart_write_bytes(s_uart_num, tx, sizeof(tx));
     uart_wait_tx_done(s_uart_num, pdMS_TO_TICKS(100));
 
+    /* Read 3-byte header first so 5-byte exception frames (func | 0x80) fail fast */
     uint8_t rx[64] = {0};
-    int expected_len = 3 + reg_cnt * 2 + 2;
-    int rx_len = uart_read_bytes(s_uart_num, rx, expected_len, pdMS_TO_TICKS(300));
-    if (rx_len < 5 || rx_len != expected_len) {
-        return ESP_ERR_TIMEOUT;
+    int hdr_len = uart_read_bytes(s_uart_num, rx, 3, pdMS_TO_TICKS(300));
+    if (hdr_len != 3) {
+        err = ESP_ERR_TIMEOUT;
+        goto unlock;
+    }
+    if (rx[0] != addr) {
+        err = ESP_ERR_INVALID_RESPONSE;
+        goto unlock;
+    }
+    if (rx[1] == (uint8_t)(func | 0x80U)) {
+        int crc_tail = uart_read_bytes(s_uart_num, rx + 3, 2, pdMS_TO_TICKS(50));
+        if (crc_tail == 2) {
+            uint16_t crc_calc = modbus_crc16(rx, 3);
+            uint16_t crc_recv = (uint16_t)rx[3] | ((uint16_t)rx[4] << 8);
+            if (crc_calc != crc_recv) {
+                err = ESP_ERR_INVALID_CRC;
+                goto unlock;
+            }
+        }
+        ESP_LOGW(TAG, "Modbus 0x%02X exception response: addr=0x%02X code=0x%02X",
+                 func, addr, rx[2]);
+        err = ESP_ERR_INVALID_RESPONSE;
+        goto unlock;
+    }
+    if (rx[1] != func || rx[2] != (uint8_t)(reg_cnt * 2U)) {
+        err = ESP_ERR_INVALID_RESPONSE;
+        goto unlock;
     }
 
-    if (rx[0] != addr || rx[1] != func || rx[2] != (reg_cnt * 2)) {
-        return ESP_ERR_INVALID_RESPONSE;
+    int remain_len = (int)(reg_cnt * 2U + 2U);
+    int tail_len = uart_read_bytes(s_uart_num, rx + 3, (uint32_t)remain_len, pdMS_TO_TICKS(300));
+    if (tail_len != remain_len) {
+        err = ESP_ERR_TIMEOUT;
+        goto unlock;
     }
 
-    uint16_t crc_calc = modbus_crc16(rx, rx_len - 2);
+    int rx_len = 3 + tail_len;
+    uint16_t crc_calc = modbus_crc16(rx, (size_t)(rx_len - 2));
     uint16_t crc_recv = (uint16_t)rx[rx_len - 2] | ((uint16_t)rx[rx_len - 1] << 8);
     if (crc_calc != crc_recv) {
-        return ESP_ERR_INVALID_CRC;
+        err = ESP_ERR_INVALID_CRC;
+        goto unlock;
     }
 
     for (uint16_t i = 0; i < reg_cnt; i++) {
         out_regs[i] = ((uint16_t)rx[3 + i * 2] << 8) | rx[4 + i * 2];
     }
-    return ESP_OK;
+
+unlock:
+    if (s_bus_mutex) {
+        xSemaphoreGive(s_bus_mutex);
+    }
+    return err;
 }
 
 esp_err_t modbus_write_single_register(uint8_t addr, uint16_t reg_addr, uint16_t value)
@@ -190,6 +249,11 @@ esp_err_t modbus_write_single_register(uint8_t addr, uint16_t reg_addr, uint16_t
              s_relay_state ? "ON" : "OFF");
     return ESP_OK;
 #else
+    if (s_bus_mutex && xSemaphoreTake(s_bus_mutex, pdMS_TO_TICKS(MODBUS_BUS_LOCK_TIMEOUT_MS)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    esp_err_t err = ESP_OK;
     uart_flush_input(s_uart_num);
     uart_write_bytes(s_uart_num, tx, sizeof(tx));
     uart_wait_tx_done(s_uart_num, pdMS_TO_TICKS(100));
@@ -198,23 +262,32 @@ esp_err_t modbus_write_single_register(uint8_t addr, uint16_t reg_addr, uint16_t
     int rx_len = uart_read_bytes(s_uart_num, rx, 8, pdMS_TO_TICKS(300));
     if (rx_len == 5 && rx[0] == addr && rx[1] == (0x06 | 0x80)) {
         ESP_LOGW(TAG, "Modbus 0x06 exception response: code=0x%02X", rx[2]);
-        return ESP_ERR_INVALID_RESPONSE;
+        err = ESP_ERR_INVALID_RESPONSE;
+        goto unlock;
     }
     if (rx_len != 8) {
-        return ESP_ERR_TIMEOUT;
+        err = ESP_ERR_TIMEOUT;
+        goto unlock;
     }
 
     uint16_t crc_calc = modbus_crc16(rx, 6);
     uint16_t crc_recv = (uint16_t)rx[6] | ((uint16_t)rx[7] << 8);
     if (crc_calc != crc_recv) {
-        return ESP_ERR_INVALID_CRC;
+        err = ESP_ERR_INVALID_CRC;
+        goto unlock;
     }
     if (memcmp(tx, rx, 6) != 0) {
-        return ESP_ERR_INVALID_RESPONSE;
+        err = ESP_ERR_INVALID_RESPONSE;
+        goto unlock;
     }
 
     s_relay_state = (value != 0);
-    return ESP_OK;
+
+unlock:
+    if (s_bus_mutex) {
+        xSemaphoreGive(s_bus_mutex);
+    }
+    return err;
 #endif
 }
 

@@ -8,8 +8,9 @@
 
 | 模块 | 状态所有者 | 守护测试 / 验证方式 | 最近变更 |
 |---|---|---|---|
-| `net_mqtt` (QoS0 实时直发、QoS1 PUBACK & 下行订阅) | `components/net_mqtt/net_mqtt.c` | 无自动化（`idf.py build` + Wokwi/MQTTX 手工验收） | dual-channel-telemetry / 2026-11-29 |
-| `app_main` (双通道遥测、下行指令与 OTA 自检) | `main/app_main.c` | `tests/test_dual_channel_payload.py` + `idf.py build` + Wokwi/MQTT 手工验收 | dual-channel-telemetry / 2026-11-29 |
+| `net_mqtt` (QoS0 实时直发、QoS1 PUBACK & 下行订阅) | `components/net_mqtt/net_mqtt.c` | 无自动化（`idf.py build` + Wokwi/MQTTX 手工验收） | m2-bus-concurrency / 2026-11-29 |
+| `app_main` (双通道遥测、下行指令与 OTA 自检) | `main/app_main.c` | `tests/test_dual_channel_payload.py` + `idf.py build` + Wokwi/MQTT 手工验收 | m2-bus-concurrency / 2026-11-29 |
+| `modbus_rtu` (RS485 半双工互斥与异常帧解析) | `components/modbus_rtu/modbus_rtu.c` | `tests/test_modbus_protocol.py` + `tests/test_c_host_suite.py` + `idf.py build` | m2-bus-concurrency / 2026-11-29 |
 | `edge_config` (NVS 参数与 `boot_id` 持久化) | `components/edge_storage/edge_storage.c` | 无自动化（`idf.py build` + Wokwi/MQTTX 手工验收） | dual-channel-telemetry / 2026-11-29 |
 | `edge_cache` (NOR Flash 环形缓存 v2) | `components/edge_storage/edge_storage.c` | `tests/test_cache_ring_recovery.py`（宿主机 `unittest`） | cache-wrap-fix / 2026-11-23 |
 | `edge_ota` (双分区 OTA 与防变砖回滚) | `components/edge_ota/edge_ota.c` | 无自动化（`idf.py build` + Wokwi/MQTT 手工验收） | dual-ota-rollback / 2026-11-25 |
@@ -20,14 +21,14 @@
 - Owner: `components/net_mqtt/net_mqtt.c`（单例 `s_mqtt_client` + `s_pub_mutex` + `s_puback_sem` + `s_puback_lock`）
 - States: `IDLE`(未发布/无 in-flight `s_pending_msg_id == -1`) `IN_FLIGHT`(等待匹配 `msg_id` 的 `MQTT_EVENT_PUBLISHED`) `ABORTED`(断连/错误/模拟断网提前唤醒)
 - 并发/防重/取消/幂等: `net_mqtt_publish_qos0()` 绕开 `s_pub_mutex` 非阻塞直发实时快照；`net_mqtt_publish_qos1_sync()` 由 `s_pub_mutex` 序列化，`s_puback_lock` 临界区配合 `s_last_puback_msg_id` 防止 `publish()` 返回前已收到 PUBACK 导致的唤醒丢失。
-- 恢复: `MQTT_EVENT_DISCONNECTED` / `MQTT_EVENT_ERROR` / `net_mqtt_set_sim_offline(true)` 立即调用 `abort_pending_puback()` 释放等待方；重连进入 `MQTT_EVENT_CONNECTED` 时自动 QoS1 续订 `s_cmd_topic`。
+- 恢复: `MQTT_EVENT_DISCONNECTED` / `MQTT_EVENT_ERROR` / `WIFI_EVENT_STA_DISCONNECTED` / `net_mqtt_set_sim_offline(true)` 立即调用 `abort_pending_puback()` 释放等待方；重连进入 `MQTT_EVENT_CONNECTED` 时自动 QoS1 续订 `s_cmd_topic`。
 - 跃迁: `IDLE` + `publish_qos1_sync` -> `IN_FLIGHT`；`IN_FLIGHT` + `MQTT_EVENT_PUBLISHED(msg_id匹配)` -> `IDLE`(`ESP_OK`)；`IN_FLIGHT` + `DISCONNECTED/SIM_OFFLINE` -> `IDLE`(`ESP_ERR_INVALID_STATE`)；`IN_FLIGHT` + `ERROR` -> `IDLE`(`ESP_FAIL`)；`IN_FLIGHT` + 超时 -> `IDLE`(`ESP_ERR_TIMEOUT`)；`publish_qos0` 无状态切换直接返回入队结果
 - 错误码: `ESP_ERR_INVALID_ARG`: 空指针或 `timeout_ms==0`；`ESP_ERR_INVALID_STATE`: 未联网/模拟断网/等待期间断连；`ESP_ERR_TIMEOUT`: 获取锁或等待 PUBACK 超时；`ESP_FAIL`: `esp_mqtt_client_publish` 入队失败或 MQTT 错误
 
 ### 模块: `app_main` (双通道遥测、下行指令与 OTA 自检)
 - Owner: `main/app_main.c`（`s_live_queue` 深度 1 覆写、`s_history_queue` 深度 16 FIFO、`s_cmd_queue` 深度 4 / 384B；Core 0 `mqtt_live_task` + `mqtt_upload_task`）
 - States: 每次采样生成同源 `(boot_id, seq)`：实时通道经 `mqtt_live_task` 非阻塞 QoS0 发往 `CONFIG_GATEWAY_MQTT_LIVE_TOPIC`（不写 Flash）；历史通道在断网或 `edge_cache_has_data()` 为真时统一入 Flash 队尾保持严格 FIFO，仅在 `net_mqtt_publish_qos1_sync(CONFIG_GATEWAY_MQTT_HISTORY_TOPIC, ...) == ESP_OK` 时执行 `edge_cache_ack()`（At-Least-Once）。上电若为 `PENDING_VERIFY`，由 `check_ota_self_test()` 监控 `s_sensor_task_alive && s_mqtt_task_alive && s_live_task_alive && net_mqtt_is_wifi_connected()`。
-- 并发/防重/取消/幂等: `sensor_poll_task` 非阻塞写 `s_live_queue`（覆写）与 `s_history_queue`（队满丢弃并记 `GW_LOG_WARN`）；`on_mqtt_cmd` 回调非阻塞 `xQueueSend(..., 0)` 解耦；三任务均接入 TWDT(20s) 分片喂狗；`s_ota_self_test_done` 保证自检确认/超时回滚单次执行。
+- 并发/防重/取消/幂等: `sensor_poll_task` 按绝对唤醒时刻推进采样节拍（`<= 500ms` 分片喂狗并响应 `s_poll_interval_ms` 动态调小），非阻塞写 `s_live_queue`（覆写）与 `s_history_queue`（队满丢弃并记 `GW_LOG_WARN` + 累加 `s_cache_drop_cnt`）；在线直发失败回退 `edge_cache_push()` 失败时记 `GW_LOG_ERROR` 并累加 `s_cache_drop_cnt`；`on_mqtt_cmd` 回调非阻塞 `xQueueSend(..., 0)` 解耦；三任务均接入 TWDT(20s) 分片喂狗；`s_ota_self_test_done` 保证自检确认/超时回滚单次执行。
 - 恢复: 非法 JSON / 未知 `cmd` / 参数越界不崩溃，回传 `{"ok":false,"err":"..."}` 并写 `syslog`；`reboot`/`rollback` 先同步发回执再延迟 500ms 重启/回滚；自检超 `CONFIG_GATEWAY_OTA_SELF_TEST_TIMEOUT_S` 未通过触发回滚重启。
 - 跃迁: `MQTT_EVENT_DATA` -> `s_cmd_queue` -> `handle_single_command` -> `publish_cmd_ack(CONFIG_GATEWAY_MQTT_ACK_TOPIC)`；`ota` 异步完成后经 `on_ota_done` 上报 `cmd:"ota_result"`。
 - 错误码: JSON 回执 `err` 字段：`invalid_json`、`missing_cmd`、`interval_out_of_range`、`invalid_relay_state`、`unknown_cmd`、`nvs_save_failed`、`missing_url`、`invalid_url`、`ota_busy`、`ota_start_failed`、`no_rollback_partition` 或 Modbus/OTA `esp_err_to_name()`
@@ -55,6 +56,14 @@
 - 恢复: 下载/镜像头/校验失败自动调用 `esp_https_ota_abort()` 并回到 `IDLE`，当前运行分区无损；新固件处于 `PENDING_VERIFY` 时若 Panic/看门狗复位或自检超时，Bootloader/应用自动回滚到上一有效槽位。
 - 跃迁: `IDLE` + `edge_ota_start_async` -> `RUNNING`；`RUNNING` + `esp_https_ota_finish==ESP_OK` -> `REBOOTING` -> `esp_restart()`（新分区进入 `PENDING_VERIFY`）；`RUNNING` + 任意错误 -> `esp_https_ota_abort` -> `IDLE`；`PENDING_VERIFY` + `edge_ota_confirm_valid` -> `VALID`；`PENDING_VERIFY` + 崩溃/超时/`edge_ota_rollback_and_reboot` -> 回滚旧槽
 - 错误码: `ESP_ERR_INVALID_ARG`(非 `http://`/`https://` URL 或超长)、`ESP_ERR_INVALID_STATE`(OTA 进行中)、`ESP_ERR_INVALID_VERSION`(同版本跳过)、`ESP_ERR_OTA_ROLLBACK_INVALID_STATE`(无有效回滚分区)、`ESP_ERR_OTA_VALIDATE_FAILED`(镜像校验失败)
+
+### 模块: `modbus_rtu` (RS485 半双工互斥与异常帧解析)
+- Owner: `components/modbus_rtu/modbus_rtu.c`（`s_bus_mutex` 保护 UART 半双工事务，`MODBUS_BUS_LOCK_TIMEOUT_MS = 1000U`）
+- States: `UNINIT`(`s_bus_mutex == NULL`) `SIM_MODE`(`CONFIG_GATEWAY_SIMULATE_SENSOR=y`) `RS485_READY`(硬件 UART 就绪；`CONFIG_GATEWAY_RS485_DE_PIN >= 0` 时启用 `UART_MODE_RS485_HALF_DUPLEX`)
+- 并发/防重/取消/幂等: `modbus_read_registers()`（Core 1）与 `modbus_write_single_register()`（Core 0）通过 `s_bus_mutex` 序列化完整「清缓冲 → 发送 → 等待发送完成 → 接收校验」事务，超时 `1000ms` 快速返回避免饿死 TWDT。
+- 恢复: 读寄存器先收 3 字节帧头，遇 `func | 0x80` 异常响应仅补读 2 字节 CRC 即返回 `ESP_ERR_INVALID_RESPONSE` 并释放互斥锁，不空等整包超时。
+- 跃迁: `RS485_READY` + `read/write` -> 持锁事务 -> 正常/异常/超时/CRC错均经 `unlock` 释放 `s_bus_mutex`
+- 错误码: `ESP_ERR_INVALID_ARG`(空指针或寄存器数越界)、`ESP_ERR_TIMEOUT`(获取互斥锁或 UART 读取超时)、`ESP_ERR_INVALID_RESPONSE`(从站异常帧 `func|0x80` 或帧头不匹配)、`ESP_ERR_INVALID_CRC`(CRC16 校验失败)
 
 ## 登记模板（按需追加）
 

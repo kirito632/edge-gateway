@@ -370,6 +370,13 @@ esp_err_t uart_set_pin(uart_port_t uart_num, int tx_io_num, int rx_io_num, int r
     return ESP_OK;
 }
 
+esp_err_t uart_set_mode(uart_port_t uart_num, uart_mode_t mode)
+{
+    (void)uart_num;
+    (void)mode;
+    return ESP_OK;
+}
+
 esp_err_t uart_driver_install(uart_port_t uart_num, int rx_buffer_size, int tx_buffer_size,
                               int queue_size, void *uart_queue, int intr_alloc_flags)
 {
