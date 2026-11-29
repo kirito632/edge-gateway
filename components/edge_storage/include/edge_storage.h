@@ -36,6 +36,11 @@ typedef struct {
 esp_err_t edge_storage_init(void);
 
 /**
+ * @brief Return the monotonic persistent boot ID incremented once per boot in NVS ("gw_sys").
+ */
+uint32_t edge_storage_get_boot_id(void);
+
+/**
  * @brief Load persistent gateway config from NVS (falls back to safe defaults on first boot).
  */
 esp_err_t edge_config_load(gateway_config_t *out_cfg);

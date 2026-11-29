@@ -55,6 +55,13 @@ esp_err_t net_mqtt_set_cmd_handler(const char *cmd_topic, net_mqtt_cmd_cb_t cb);
 esp_err_t net_mqtt_publish(const char *topic, const char *payload);
 
 /**
+ * @brief Publish a JSON payload with QoS 0 (non-blocking, fire-and-forget for live snapshots).
+ *
+ * Bypasses s_pub_mutex and PUBACK waiting so live telemetry is never blocked by history backfill.
+ */
+esp_err_t net_mqtt_publish_qos0(const char *topic, const char *payload);
+
+/**
  * @brief Publish a JSON payload with QoS 1 and block until broker PUBACK or timeout/disconnect.
  *
  * @return ESP_OK on confirmed PUBACK, ESP_ERR_TIMEOUT on timeout,

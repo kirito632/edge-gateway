@@ -17,6 +17,9 @@ static const char *TAG = "edge_storage";
 #define NVS_NS_CFG           "gw_cfg"
 #define NVS_KEY_POLL_MS      "poll_ms"
 #define NVS_KEY_RELAY        "relay"
+/* Separate NVS namespace so factory_reset ("gw_cfg") never resets monotonic boot_id */
+#define NVS_NS_SYS           "gw_sys"
+#define NVS_KEY_BOOT_ID      "boot_id"
 
 #define FLASH_SECTOR_SIZE    4096U
 #define CACHE_ENTRY_SIZE     128U
@@ -61,6 +64,35 @@ static uint32_t s_cache_total_drained = 0;
 static uint32_t s_log_write_off = 0;
 static uint32_t s_log_valid_cnt = 0;
 static bool     s_log_wrapped   = false;
+static uint32_t s_boot_id       = 0;
+
+static void init_persistent_boot_id(void)
+{
+    uint32_t boot_id = 0;
+    nvs_handle_t h = 0;
+    esp_err_t err = nvs_open(NVS_NS_SYS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to open NVS namespace '%s' for boot_id (%s), fallback=1",
+                 NVS_NS_SYS, esp_err_to_name(err));
+        s_boot_id = 1U;
+        return;
+    }
+
+    (void)nvs_get_u32(h, NVS_KEY_BOOT_ID, &boot_id);
+    boot_id = (boot_id >= 0xFFFFFFFEU) ? 1U : (boot_id + 1U);
+
+    err = nvs_set_u32(h, NVS_KEY_BOOT_ID, boot_id);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to persist boot_id=%lu (%s)",
+                 (unsigned long)boot_id, esp_err_to_name(err));
+    }
+    s_boot_id = boot_id;
+}
 
 static void scan_cache_partition(void)
 {
@@ -217,13 +249,20 @@ esp_err_t edge_storage_init(void)
         return ESP_ERR_NOT_FOUND;
     }
 
+    init_persistent_boot_id();
     scan_cache_partition();
     scan_syslog_partition();
-    ESP_LOGI(TAG, "Storage ready: cache(w=%lu, r=%lu, pending=%lu, next_seq=%lu) syslog(w=%lu, cnt=%lu)",
+    ESP_LOGI(TAG, "Storage ready: boot_id=%lu cache(w=%lu, r=%lu, pending=%lu, next_seq=%lu) syslog(w=%lu, cnt=%lu)",
+             (unsigned long)s_boot_id,
              (unsigned long)s_cache_write_off, (unsigned long)s_cache_read_off,
              (unsigned long)s_cache_pending_cnt, (unsigned long)s_cache_next_seq,
              (unsigned long)s_log_write_off, (unsigned long)s_log_valid_cnt);
     return ESP_OK;
+}
+
+uint32_t edge_storage_get_boot_id(void)
+{
+    return s_boot_id;
 }
 
 esp_err_t edge_cache_push(const char *json, size_t len)

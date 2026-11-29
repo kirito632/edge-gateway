@@ -32,11 +32,17 @@ menu "Edge Gateway Configuration"
         help
             MQTT Client ID (for Bemfa Cloud, set this to your private UID).
 
-    config GATEWAY_MQTT_TOPIC
-        string "MQTT Publish Topic"
-        default "esp32s3/edge_gateway/telemetry"
+    config GATEWAY_MQTT_LIVE_TOPIC
+        string "MQTT Live Telemetry Topic"
+        default "esp32s3/edge_gateway/telemetry/live"
         help
-            MQTT topic for uploading sensor telemetry JSON.
+            MQTT topic for latest-wins live sensor telemetry snapshots (QoS 0).
+
+    config GATEWAY_MQTT_HISTORY_TOPIC
+        string "MQTT History Telemetry Topic"
+        default "esp32s3/edge_gateway/telemetry/history"
+        help
+            MQTT topic for persistent FIFO historical telemetry and offline backfill (QoS 1).
 
     config GATEWAY_MQTT_CMD_TOPIC
         string "MQTT Downlink Command Topic"

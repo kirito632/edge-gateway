@@ -29,14 +29,40 @@ typedef struct {
     char payload[384];
 } mqtt_cmd_msg_t;
 
-static QueueHandle_t     s_telemetry_queue   = NULL;
+typedef struct {
+    uint32_t boot_id;
+    uint32_t seq;
+    uint32_t timestamp_ms;
+    float    temperature;
+    float    humidity;
+    float    light_lux;
+    bool     relay_state;
+} telemetry_record_t;
+
+static QueueHandle_t     s_live_queue        = NULL;
+static QueueHandle_t     s_history_queue     = NULL;
 static QueueHandle_t     s_cmd_queue         = NULL;
+static uint32_t          s_telemetry_seq     = 0;
 static uint32_t          s_mqtt_pub_cnt      = 0;
 static volatile uint32_t s_poll_interval_ms  = GW_CFG_POLL_INTERVAL_DEFAULT_MS;
 static volatile bool     s_sensor_task_alive = false;
 static volatile bool     s_mqtt_task_alive   = false;
+static volatile bool     s_live_task_alive   = false;
 static bool              s_ota_self_test_done = false;
 static int64_t           s_boot_time_us      = 0;
+
+static int format_telemetry_json(const telemetry_record_t *rec, char *buf, size_t buf_size)
+{
+    return snprintf(buf, buf_size,
+                    "{\"boot\":%lu,\"seq\":%lu,\"temp\":%.1f,\"humi\":%.1f,\"light\":%.0f,\"relay\":%d,\"ts\":%lu}",
+                    (unsigned long)rec->boot_id,
+                    (unsigned long)rec->seq,
+                    rec->temperature,
+                    rec->humidity,
+                    rec->light_lux,
+                    rec->relay_state ? 1 : 0,
+                    (unsigned long)rec->timestamp_ms);
+}
 
 static esp_err_t persist_current_config(void)
 {
@@ -113,7 +139,7 @@ static void check_ota_self_test(void)
         return;
     }
 
-    if (s_sensor_task_alive && s_mqtt_task_alive && net_mqtt_is_wifi_connected()) {
+    if (s_sensor_task_alive && s_mqtt_task_alive && s_live_task_alive && net_mqtt_is_wifi_connected()) {
         if (edge_ota_confirm_valid() == ESP_OK) {
             s_ota_self_test_done = true;
         }
@@ -123,10 +149,11 @@ static void check_ota_self_test(void)
     int64_t elapsed_us = esp_timer_get_time() - s_boot_time_us;
     int64_t timeout_us = (int64_t)CONFIG_GATEWAY_OTA_SELF_TEST_TIMEOUT_S * 1000000LL;
     if (elapsed_us >= timeout_us) {
-        ESP_LOGE(TAG, "OTA self-test timed out (%ds): sensor=%d mqtt_task=%d wifi=%d",
+        ESP_LOGE(TAG, "OTA self-test timed out (%ds): sensor=%d mqtt_task=%d live_task=%d wifi=%d",
                  CONFIG_GATEWAY_OTA_SELF_TEST_TIMEOUT_S,
                  s_sensor_task_alive ? 1 : 0,
                  s_mqtt_task_alive ? 1 : 0,
+                 s_live_task_alive ? 1 : 0,
                  net_mqtt_is_wifi_connected() ? 1 : 0);
         esp_err_t rerr = edge_ota_rollback_and_reboot("self-test timeout");
         if (rerr != ESP_OK) {
@@ -259,6 +286,7 @@ static void handle_single_command(const char *payload)
                 cJSON_AddStringToObject(ack, "partition", ota_info.partition_label);
                 cJSON_AddStringToObject(ack, "ota_state", ota_info.ota_state_str);
                 cJSON_AddBoolToObject(ack, "rollback_possible", ota_info.rollback_available);
+                cJSON_AddNumberToObject(ack, "boot_id", (double)edge_storage_get_boot_id());
                 cJSON_AddNumberToObject(ack, "interval_ms", (double)s_poll_interval_ms);
                 cJSON_AddNumberToObject(ack, "relay", modbus_get_relay_state() ? 1 : 0);
                 cJSON_AddNumberToObject(ack, "cache_pending", (double)edge_cache_pending_count());
@@ -386,10 +414,32 @@ static void sensor_poll_task(void *arg)
         esp_task_wdt_reset();
         modbus_poll_all(&telemetry);
         s_sensor_task_alive = true;
-        ESP_LOGI(TAG, "[Core %d] Sample: temp=%.1fC humi=%.1f%% light=%.0flx relay=%d",
-                 xPortGetCoreID(), telemetry.temperature, telemetry.humidity,
-                 telemetry.light_lux, modbus_get_relay_state() ? 1 : 0);
-        xQueueOverwrite(s_telemetry_queue, &telemetry);
+
+        s_telemetry_seq = (s_telemetry_seq >= 0xFFFFFFFEU) ? 1U : (s_telemetry_seq + 1U);
+        telemetry_record_t rec = {
+            .boot_id      = edge_storage_get_boot_id(),
+            .seq          = s_telemetry_seq,
+            .timestamp_ms = telemetry.timestamp_ms,
+            .temperature  = telemetry.temperature,
+            .humidity     = telemetry.humidity,
+            .light_lux    = telemetry.light_lux,
+            .relay_state  = modbus_get_relay_state(),
+        };
+
+        ESP_LOGI(TAG, "[Core %d] Sample (boot=%lu seq=%lu): temp=%.1fC humi=%.1f%% light=%.0flx relay=%d",
+                 xPortGetCoreID(), (unsigned long)rec.boot_id, (unsigned long)rec.seq,
+                 rec.temperature, rec.humidity, rec.light_lux, rec.relay_state ? 1 : 0);
+
+        /* Live channel: latest-wins snapshot (never blocks) */
+        xQueueOverwrite(s_live_queue, &rec);
+
+        /* History channel: bounded FIFO queue (non-blocking to protect Core 1 cadence) */
+        if (xQueueSend(s_history_queue, &rec, 0) != pdTRUE) {
+            ESP_LOGW(TAG, "[Core %d] History queue full, dropping boot=%lu seq=%lu",
+                     xPortGetCoreID(), (unsigned long)rec.boot_id, (unsigned long)rec.seq);
+            edge_syslog_write(GW_LOG_WARN, "History queue full");
+        }
+
         push_ui_snapshot(&telemetry);
 
         /* Sleep in <=500ms slices so dynamic interval updates & TWDT resets stay responsive */
@@ -404,12 +454,46 @@ static void sensor_poll_task(void *arg)
     }
 }
 
+static void mqtt_live_task(void *arg)
+{
+    ESP_ERROR_CHECK(esp_task_wdt_add(NULL));
+    ESP_LOGI(TAG, "mqtt_live_task started on Core %d", xPortGetCoreID());
+
+    telemetry_record_t rec = {0};
+    char json_buf[128];
+
+    while (1) {
+        esp_task_wdt_reset();
+        s_live_task_alive = true;
+
+        if (xQueueReceive(s_live_queue, &rec, pdMS_TO_TICKS(200)) == pdTRUE) {
+            if (!net_mqtt_is_connected()) {
+                continue;
+            }
+            int len = format_telemetry_json(&rec, json_buf, sizeof(json_buf));
+            if (len <= 0 || (size_t)len >= sizeof(json_buf)) {
+                continue;
+            }
+            esp_err_t pub_err = net_mqtt_publish_qos0(CONFIG_GATEWAY_MQTT_LIVE_TOPIC, json_buf);
+            if (pub_err == ESP_OK) {
+                ESP_LOGI(TAG, "[Core %d] Live MQTT QoS0 OK (boot=%lu seq=%lu): %s",
+                         xPortGetCoreID(), (unsigned long)rec.boot_id,
+                         (unsigned long)rec.seq, json_buf);
+            } else {
+                ESP_LOGW(TAG, "[Core %d] Live MQTT QoS0 failed (%s)",
+                         xPortGetCoreID(), esp_err_to_name(pub_err));
+            }
+        }
+    }
+}
+
 static void mqtt_upload_task(void *arg)
 {
     ESP_ERROR_CHECK(esp_task_wdt_add(NULL));
     ESP_LOGI(TAG, "mqtt_upload_task started on Core %d", xPortGetCoreID());
 
-    gateway_telemetry_t telemetry = {0};
+    telemetry_record_t rec = {0};
+    gateway_telemetry_t last_ui_telemetry = {0};
     char json_buf[128];
     char cached_buf[128];
     bool was_offline_caching = false;
@@ -425,70 +509,47 @@ static void mqtt_upload_task(void *arg)
         net_mqtt_set_sim_offline(gpio_get_level(CONFIG_GATEWAY_SIM_OFFLINE_SW_PIN) == 0);
 #endif
 
-        if (xQueueReceive(s_telemetry_queue, &telemetry, pdMS_TO_TICKS(200)) == pdTRUE) {
-            int len = snprintf(json_buf, sizeof(json_buf),
-                               "{\"temp\":%.1f,\"humi\":%.1f,\"light\":%.0f,\"relay\":%d,\"ts\":%lu}",
-                               telemetry.temperature, telemetry.humidity,
-                               telemetry.light_lux, modbus_get_relay_state() ? 1 : 0,
-                               (unsigned long)telemetry.timestamp_ms);
+        /* If connected with Flash backlog, poll queue without blocking so backfill stays brisk */
+        TickType_t wait_ticks = (net_mqtt_is_connected() && edge_cache_has_data())
+                                    ? 0
+                                    : pdMS_TO_TICKS(200);
+        bool ui_dirty = false;
+
+        while (xQueueReceive(s_history_queue, &rec, wait_ticks) == pdTRUE) {
+            wait_ticks = 0;
+            last_ui_telemetry.temperature  = rec.temperature;
+            last_ui_telemetry.humidity     = rec.humidity;
+            last_ui_telemetry.light_lux    = rec.light_lux;
+            last_ui_telemetry.timestamp_ms = rec.timestamp_ms;
+            ui_dirty = true;
+
+            int len = format_telemetry_json(&rec, json_buf, sizeof(json_buf));
             if (len <= 0 || (size_t)len >= sizeof(json_buf)) {
                 continue;
             }
 
-            if (net_mqtt_is_connected()) {
+            if (net_mqtt_is_connected() && !edge_cache_has_data()) {
+                /* Online and caught up: publish directly to history topic (QoS 1) without Flash wear */
                 was_offline_caching = false;
-
-                /* Drain up to 5 offline cached records per cycle; only ACK after broker PUBACK */
-                int drained = 0;
-                while (edge_cache_has_data() && drained < 5) {
-                    size_t clen = 0;
-                    esp_err_t err = edge_cache_peek(cached_buf, sizeof(cached_buf), &clen);
-                    if (err == ESP_OK) {
-                        esp_err_t pub_err = net_mqtt_publish_qos1_sync(
-                            CONFIG_GATEWAY_MQTT_TOPIC, cached_buf,
-                            CONFIG_GATEWAY_MQTT_PUBACK_TIMEOUT_MS);
-                        if (pub_err == ESP_OK) {
-                            edge_cache_ack();
-                            s_mqtt_pub_cnt++;
-                            drained++;
-                        } else {
-                            ESP_LOGW(TAG, "[Core %d] Backfill PUBACK failed (%s), keeping record in Flash",
-                                     xPortGetCoreID(), esp_err_to_name(pub_err));
-                            break;
-                        }
-                    } else if (err == ESP_ERR_NOT_FOUND) {
-                        break;
-                    }
-                    esp_task_wdt_reset();
-                    vTaskDelay(pdMS_TO_TICKS(100));
-                }
-
-                if (drained > 0) {
-                    uint32_t remain = edge_cache_pending_count();
-                    ESP_LOGI(TAG, "[Core %d] Backfill batch (PUBACK verified): drained=%d, remain=%lu",
-                             xPortGetCoreID(), drained, (unsigned long)remain);
-                    edge_syslog_writef(GW_LOG_INFO, "Backfill +%d (rem %lu)",
-                                       drained, (unsigned long)remain);
-                }
-
                 esp_err_t pub_err = net_mqtt_publish_qos1_sync(
-                    CONFIG_GATEWAY_MQTT_TOPIC, json_buf,
+                    CONFIG_GATEWAY_MQTT_HISTORY_TOPIC, json_buf,
                     CONFIG_GATEWAY_MQTT_PUBACK_TIMEOUT_MS);
                 if (pub_err == ESP_OK) {
                     s_mqtt_pub_cnt++;
-                    ESP_LOGI(TAG, "[Core %d] MQTT PUBACK OK (#%lu): %s",
+                    ESP_LOGI(TAG, "[Core %d] History MQTT PUBACK OK (#%lu): %s",
                              xPortGetCoreID(), (unsigned long)s_mqtt_pub_cnt, json_buf);
                 } else {
                     edge_cache_push(json_buf, (size_t)len);
-                    ESP_LOGW(TAG, "[Core %d] MQTT PUBACK failed (%s) -> Flash cache (pending=%lu)",
+                    ESP_LOGW(TAG, "[Core %d] History PUBACK failed (%s) -> Flash FIFO (pending=%lu)",
                              xPortGetCoreID(), esp_err_to_name(pub_err),
                              (unsigned long)edge_cache_pending_count());
                 }
             } else {
+                /* Offline OR backlog pending: append to Flash tail to preserve strict history FIFO */
                 esp_err_t push_err = edge_cache_push(json_buf, (size_t)len);
                 uint32_t pending = edge_cache_pending_count();
                 if (push_err == ESP_OK) {
-                    ESP_LOGW(TAG, "[Core %d] Offline -> Flash ring cache (pending=%lu): %s",
+                    ESP_LOGW(TAG, "[Core %d] History -> Flash FIFO (pending=%lu): %s",
                              xPortGetCoreID(), (unsigned long)pending, json_buf);
                     if (!was_offline_caching || (pending % 5 == 0)) {
                         edge_syslog_writef(GW_LOG_WARN, "Cache push (cnt=%lu)",
@@ -501,7 +562,48 @@ static void mqtt_upload_task(void *arg)
                 }
             }
 
-            push_ui_snapshot(&telemetry);
+            esp_task_wdt_reset();
+        }
+
+        /* Drain a bounded batch from Flash FIFO when online; only ACK after broker PUBACK */
+        if (net_mqtt_is_connected() && edge_cache_has_data()) {
+            was_offline_caching = false;
+            int drained = 0;
+            while (edge_cache_has_data() && drained < 5) {
+                size_t clen = 0;
+                esp_err_t err = edge_cache_peek(cached_buf, sizeof(cached_buf), &clen);
+                if (err == ESP_OK) {
+                    esp_err_t pub_err = net_mqtt_publish_qos1_sync(
+                        CONFIG_GATEWAY_MQTT_HISTORY_TOPIC, cached_buf,
+                        CONFIG_GATEWAY_MQTT_PUBACK_TIMEOUT_MS);
+                    if (pub_err == ESP_OK) {
+                        edge_cache_ack();
+                        s_mqtt_pub_cnt++;
+                        drained++;
+                    } else {
+                        ESP_LOGW(TAG, "[Core %d] Backfill PUBACK failed (%s), keeping record in Flash",
+                                 xPortGetCoreID(), esp_err_to_name(pub_err));
+                        break;
+                    }
+                } else if (err == ESP_ERR_NOT_FOUND) {
+                    break;
+                }
+                esp_task_wdt_reset();
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+
+            if (drained > 0) {
+                uint32_t remain = edge_cache_pending_count();
+                ESP_LOGI(TAG, "[Core %d] History backfill (PUBACK verified): drained=%d, remain=%lu",
+                         xPortGetCoreID(), drained, (unsigned long)remain);
+                edge_syslog_writef(GW_LOG_INFO, "Backfill +%d (rem %lu)",
+                                   drained, (unsigned long)remain);
+                ui_dirty = true;
+            }
+        }
+
+        if (ui_dirty) {
+            push_ui_snapshot(&last_ui_telemetry);
         }
     }
 }
@@ -551,8 +653,11 @@ void app_main(void)
     ESP_ERROR_CHECK(gpio_config(&sw_cfg));
 #endif
 
-    s_telemetry_queue = xQueueCreate(1, sizeof(gateway_telemetry_t));
-    configASSERT(s_telemetry_queue != NULL);
+    s_live_queue = xQueueCreate(1, sizeof(telemetry_record_t));
+    configASSERT(s_live_queue != NULL);
+
+    s_history_queue = xQueueCreate(16, sizeof(telemetry_record_t));
+    configASSERT(s_history_queue != NULL);
 
     s_cmd_queue = xQueueCreate(4, sizeof(mqtt_cmd_msg_t));
     configASSERT(s_cmd_queue != NULL);
@@ -569,7 +674,8 @@ void app_main(void)
 #endif
 
     xTaskCreatePinnedToCore(sensor_poll_task, "sensor_poll", 4096, NULL, 5, NULL, 1);
+    xTaskCreatePinnedToCore(mqtt_live_task,   "mqtt_live",   3584, NULL, 4, NULL, 0);
     xTaskCreatePinnedToCore(mqtt_upload_task, "mqtt_upload", 5120, NULL, 4, NULL, 0);
 
-    ESP_LOGI(TAG, "All gateway tasks started (Core 1: sensor/UI, Core 0: Wi-Fi/MQTT/Flash)");
+    ESP_LOGI(TAG, "All gateway tasks started (Core 1: sensor/UI, Core 0: Wi-Fi/MQTT live+history/Flash)");
 }
