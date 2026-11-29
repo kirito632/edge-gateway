@@ -1,8 +1,13 @@
 # ESP-IDF build & generated artifacts
 build/
+build_prod/
 managed_components/
 sdkconfig
 sdkconfig.old
+
+# Python bytecode
+__pycache__/
+*.py[cod]
 
 # AI workflow task artifacts
 .ai-tasks/

@@ -1,5 +1,8 @@
 # 变更记录
 
+## v4.5（2026-11-29）
+- **上游版本级 Spec 规划体系与规范守护测试**：新增按需加载 Workspace Skill `.agents/skills/plan-tasks/SKILL.md` 与版本索引 `specs/README.md`（声明唯一 `Active Spec`，冻结 `v1.0` 基线、预置 `v1.1` 活跃骨架），分离 `Offline Gate`（宿主机 `unittest` + `idf.py build`）与 `Hardware/Sim Gate`（Wokwi/真机/MQTTX）；在 `AGENTS.md` 补齐「按需加载与闸门 2 回调」顶层硬约束；`CORE.md`、`STATES.md`、`README.md`、`templates/task_template.md` 统一升至 `v4.5` 并接入活跃 `specs/<ver>/tasks.md`；新增离线守护测试 `tests/test_ai_workflow_sync.py` 自动防止规范漂移与控制字符混入。
+
 ## v4.4（2026-11-27，对齐并适配 esp32-s3-edge-gateway）
 - **验收后按需归档（回调式加载）**：新增 Workspace Skill `.agents/skills/record-change/SKILL.md` 与 Git 追踪目录 `docs/changes/`。编码与等待验收期间不加载模板、不预写正文；仅当开发者回复`验收通过`且任务属问题修复（`bugfix`）、性能优化（`perf`）或功能改动（`feature`）时，按需生成 `docs/changes/YYYYMMDD-<slug>.md`（严禁编造数据、严格脱敏）。`CORE.md` Step 5.5 与按需加载表同步接入单行引用。
 - **权威入口升级**：充实项目根 `AGENTS.md`（工程不变量 #1~#6 与标准验证命令），确立 `AGENTS.md > CORE.md > 其余 ai-workflow/` 优先级；`MEMORY.md` §二改为不变量落点索引，不再重复复述；`STATES.md` 索引列改用“守护测试 / 验证方式”并与代码在 Step 4.2 同批修改。

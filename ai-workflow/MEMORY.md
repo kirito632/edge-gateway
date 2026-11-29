@@ -5,7 +5,7 @@
 
 ```yaml
 status: initialized
-last_updated: 2026-11-27
+last_updated: 2026-11-29
 ```
 
 ## 一、Day 0 定标
@@ -26,6 +26,7 @@ last_updated: 2026-11-27
   - `components/net_mqtt/`：Wi-Fi STA 自动重连（默认 `Wokwi-GUEST`）与 `esp-mqtt`（`broker.emqx.io`）
   - `components/gateway_ui/`：LVGL + `esp_lcd_ili9341` 主界面/日志页与 10s 空闲息屏
 - 敏感文件（全规范唯一清单）：`.env*`、`*.key`、`*.pem`、`secrets*`、真实生产 Wi-Fi/MQTT 凭据
+- 进度与规范守护：里程碑进度主记录见 `specs/README.md` 指向的活跃 `specs/<ver>/tasks.md`；规范防漂移由 `tests/test_ai_workflow_sync.py` 守护
 
 ## 二、不变量 → 代码落点（内容以 AGENTS.md 为准，此处只做索引）
 
@@ -43,4 +44,4 @@ last_updated: 2026-11-27
 - ⚠️ 修改 `sdkconfig.defaults` 后若已有 `sdkconfig`，需删除旧 `sdkconfig` 或用 `idf.py reconfigure` 才会生效 —— `#esp-idf`
 - ⚠️ 修改 `partitions.csv` 或 GPIO 映射属红线，须同步检查 `diagram.json` 与 `edge_storage` 偏移假设 —— `#hardware`
 - ⚠️ Windows 受限沙箱调用 ESP-IDF 工具链会触发 `WinError 623` DLL 重定位，`idf.py build` 需在非受限环境执行 —— `#windows #esp-idf`
-- ⚠️ PowerShell 双引号字符串里的反引号是转义符（`` `a`` = 响铃符、` `n` = 换行），写含反引号的 Markdown 必须用编辑工具或单引号/Python —— `#shell #encoding`
+- ⚠️ PowerShell 双引号字符串里的反引号是转义符（`` `a`` = 响铃符、`` `n`` = 换行），写含反引号的 Markdown 必须用编辑工具或单引号/Python —— `#shell #encoding`

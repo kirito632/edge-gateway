@@ -1,11 +1,11 @@
 # 任务卡片 — `<YYYYMMDD-slug>`
 
 > **触发规则**：R 轨、预计改 ≥3 个手写文件、跨会话、高风险或显式要求留档时，闸门 1 落盘至 `.ai-tasks/<task_id>/task.md`。
-> 本卡片是任务状态的**唯一**记录（不另建 `status.json`）。
+> 本卡片是任务状态的**唯一**记录（不另建 `status.json`）；项目里程碑进度仍以 `specs/README.md` 指向的活跃 `specs/<ver>/tasks.md` 为准。
 > 保持简短，不适用写“无”；验收判定规划期填 `PENDING`，交付时只能填 CORE.md 的 6 个证据标签。
 
 ## 1. 元信息（Step 1）
-- 任务 / 日期：
+- 任务 / 日期 / 关联 `specs/<ver>/tasks.md` 编号：
 - 轨道：`R` / `N`　高风险：是/否（原因）　验证范围：`smoke` / `full`
 - 状态：`planned | approved | implementing | verifying | blocked | complete`
 - `plan_version`：1　`approved_version`：—
@@ -43,4 +43,4 @@
 - 变更历史（新事实 → `plan_version` 变化）/ 新增文件与测试登记：
 - 失败尝试（`# | 假设 | 结果 | 补丁路径`；累计 4 次熔断）：
 - 交付：验证结果摘要 / 豁免原话 / `git diff --stat` 与冻结范围对照 / `STATES.md` 同步
-- 验收后落盘清单（原文）：`MEMORY.md` / `pitfalls/` / 待归档路径 `docs/changes/YYYYMMDD-<slug>.md`（如适用）
+- 验收后落盘清单（原文）：`MEMORY.md` / `pitfalls/` / 活跃 `specs/<ver>/tasks.md` 回勾编号 / 待归档路径 `docs/changes/YYYYMMDD-<slug>.md`（如适用）
