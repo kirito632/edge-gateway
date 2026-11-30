@@ -27,7 +27,8 @@ static const char *TAG = "edge_storage";
 #define CACHE_MAGIC_VALID    0x5A5AA5A6U
 #define CACHE_MAGIC_SENT     0x5A5AA500U
 #define SYSLOG_ENTRY_SIZE    64U
-#define SYSLOG_MAGIC_VALID   0xA55A
+/* v2 syslog magic adds monotonic seq_id + truncated boot_id for sector-boundary wrap recovery */
+#define SYSLOG_MAGIC_V2      0xA55BU
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;
@@ -42,9 +43,10 @@ typedef struct __attribute__((packed)) {
 typedef struct __attribute__((packed)) {
     uint16_t magic;
     uint8_t  level;
-    uint8_t  reserved;
+    uint8_t  boot_id_lo;
+    uint32_t seq_id;
     uint32_t timestamp_ms;
-    char     msg[SYSLOG_ENTRY_SIZE - 8];
+    char     msg[SYSLOG_ENTRY_SIZE - 12];
 } syslog_entry_t;
 
 _Static_assert(sizeof(cache_entry_t) == CACHE_ENTRY_SIZE, "cache_entry_t size mismatch");
@@ -60,11 +62,23 @@ static uint32_t s_cache_pending_cnt   = 0;
 static uint32_t s_cache_next_seq      = 1;
 static uint32_t s_cache_total_pushed  = 0;
 static uint32_t s_cache_total_drained = 0;
+static uint32_t s_cache_corrupt_cnt   = 0;
 
 static uint32_t s_log_write_off = 0;
 static uint32_t s_log_valid_cnt = 0;
+static uint32_t s_log_next_seq  = 1;
 static bool     s_log_wrapped   = false;
 static uint32_t s_boot_id       = 0;
+
+static bool slot_is_all_ff(const uint8_t *buf, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        if (buf[i] != 0xFFU) {
+            return false;
+        }
+    }
+    return true;
+}
 
 static void init_persistent_boot_id(void)
 {
@@ -130,6 +144,13 @@ static void scan_cache_partition(void)
                 has_any     = true;
             }
             if (is_valid) {
+                bool len_ok = (entry->data_len > 0U && entry->data_len < sizeof(entry->payload));
+                bool crc_ok = len_ok &&
+                              (esp_rom_crc32_le(0, (const uint8_t *)entry->payload, entry->data_len) == entry->crc32);
+                if (!crc_ok) {
+                    /* Corrupt committed slot: ignore for pending count; peek will bit-clear if reached */
+                    continue;
+                }
                 if (!has_valid || entry->seq_id < min_valid_seq) {
                     min_valid_seq = entry->seq_id;
                     min_valid_off = off;
@@ -154,11 +175,11 @@ static void scan_cache_partition(void)
     s_cache_next_seq    = (max_seq >= 0xFFFFFFFEU) ? 1U : (max_seq + 1U);
     s_cache_pending_cnt = pending_count;
 
-    /* If next write slot is mid-sector and dirty (e.g. interrupted write), advance to next sector */
+    /* Check entire slot for 0xFF so half-written uncommitted slots (magic==0xFFFFFFFF) are skipped */
     if ((s_cache_write_off % FLASH_SECTOR_SIZE) != 0) {
-        uint32_t next_magic = 0xFFFFFFFFU;
-        if (esp_partition_read(s_cache_part, s_cache_write_off, &next_magic, sizeof(next_magic)) == ESP_OK &&
-            next_magic != 0xFFFFFFFFU) {
+        uint8_t next_slot[CACHE_ENTRY_SIZE];
+        if (esp_partition_read(s_cache_part, s_cache_write_off, next_slot, sizeof(next_slot)) == ESP_OK &&
+            !slot_is_all_ff(next_slot, sizeof(next_slot))) {
             s_cache_write_off = (((s_cache_write_off / FLASH_SECTOR_SIZE) + 1U) * FLASH_SECTOR_SIZE) %
                                 s_cache_part->size;
         }
@@ -175,50 +196,78 @@ static void scan_syslog_partition(void)
         return;
     }
 
-    bool found_erased = false;
-    uint32_t write_off = 0;
-    uint32_t valid_cnt = 0;
-    bool has_data_after_erased = false;
+    bool     has_any     = false;
+    uint32_t max_seq     = 0;
+    uint32_t max_seq_off = 0;
+    uint32_t valid_cnt   = 0;
 
     for (uint32_t sec = 0; sec < s_log_part->size; sec += FLASH_SECTOR_SIZE) {
         if (esp_partition_read(s_log_part, sec, sector_buf, FLASH_SECTOR_SIZE) != ESP_OK) {
             break;
         }
-        bool sec_all_erased = true;
         for (uint32_t pos = 0; pos < FLASH_SECTOR_SIZE; pos += SYSLOG_ENTRY_SIZE) {
             uint32_t off = sec + pos;
             const syslog_entry_t *entry = (const syslog_entry_t *)(sector_buf + pos);
-            if (entry->magic == 0xFFFFU) {
-                if (!found_erased) {
-                    write_off = off;
-                    found_erased = true;
-                }
-            } else {
-                sec_all_erased = false;
-                if (entry->magic == SYSLOG_MAGIC_VALID) {
-                    valid_cnt++;
-                    if (found_erased) {
-                        has_data_after_erased = true;
-                    }
-                }
-                if (!found_erased) {
-                    write_off = off + SYSLOG_ENTRY_SIZE;
-                }
+            if (entry->magic != SYSLOG_MAGIC_V2 || entry->seq_id == 0 || entry->seq_id == 0xFFFFFFFFU) {
+                continue;
+            }
+            valid_cnt++;
+            if (!has_any || entry->seq_id > max_seq) {
+                max_seq     = entry->seq_id;
+                max_seq_off = off;
+                has_any     = true;
             }
         }
-        if (found_erased && sec_all_erased && !has_data_after_erased && sec > write_off) {
-            break;
+    }
+
+    if (!has_any) {
+        free(sector_buf);
+        s_log_write_off = 0;
+        s_log_valid_cnt = 0;
+        s_log_next_seq  = 1;
+        s_log_wrapped   = false;
+        return;
+    }
+
+    uint32_t write_off = (max_seq_off + SYSLOG_ENTRY_SIZE) % s_log_part->size;
+    s_log_next_seq = (max_seq >= 0xFFFFFFFEU) ? 1U : (max_seq + 1U);
+
+    if ((write_off % FLASH_SECTOR_SIZE) != 0) {
+        uint8_t next_slot[SYSLOG_ENTRY_SIZE];
+        if (esp_partition_read(s_log_part, write_off, next_slot, sizeof(next_slot)) == ESP_OK &&
+            !slot_is_all_ff(next_slot, sizeof(next_slot))) {
+            write_off = (((write_off / FLASH_SECTOR_SIZE) + 1U) * FLASH_SECTOR_SIZE) %
+                        s_log_part->size;
+        }
+    }
+
+    bool wrapped = (write_off == 0);
+    if (!wrapped) {
+        for (uint32_t sec = (write_off / FLASH_SECTOR_SIZE) * FLASH_SECTOR_SIZE;
+             sec < s_log_part->size && !wrapped;
+             sec += FLASH_SECTOR_SIZE) {
+            if (esp_partition_read(s_log_part, sec, sector_buf, FLASH_SECTOR_SIZE) != ESP_OK) {
+                break;
+            }
+            for (uint32_t pos = 0; pos < FLASH_SECTOR_SIZE; pos += SYSLOG_ENTRY_SIZE) {
+                uint32_t off = sec + pos;
+                if (off < write_off) {
+                    continue;
+                }
+                const syslog_entry_t *entry = (const syslog_entry_t *)(sector_buf + pos);
+                if (entry->magic == SYSLOG_MAGIC_V2 && entry->seq_id != 0 && entry->seq_id != 0xFFFFFFFFU) {
+                    wrapped = true;
+                    break;
+                }
+            }
         }
     }
 
     free(sector_buf);
 
-    if (write_off >= s_log_part->size) {
-        write_off = 0;
-    }
     s_log_write_off = write_off;
     s_log_valid_cnt = valid_cnt;
-    s_log_wrapped   = has_data_after_erased;
+    s_log_wrapped   = wrapped;
 }
 
 esp_err_t edge_storage_init(void)
@@ -279,6 +328,15 @@ esp_err_t edge_cache_push(const char *json, size_t len)
 
     bool was_empty = (s_cache_pending_cnt == 0);
 
+    if ((s_cache_write_off % FLASH_SECTOR_SIZE) != 0) {
+        uint8_t cur_slot[CACHE_ENTRY_SIZE];
+        if (esp_partition_read(s_cache_part, s_cache_write_off, cur_slot, sizeof(cur_slot)) == ESP_OK &&
+            !slot_is_all_ff(cur_slot, sizeof(cur_slot))) {
+            s_cache_write_off = (((s_cache_write_off / FLASH_SECTOR_SIZE) + 1U) * FLASH_SECTOR_SIZE) %
+                                s_cache_part->size;
+        }
+    }
+
     if ((s_cache_write_off % FLASH_SECTOR_SIZE) == 0) {
         /* If overwriting unread data in this sector, advance read pointer past this sector */
         if (!was_empty &&
@@ -300,7 +358,7 @@ esp_err_t edge_cache_push(const char *json, size_t len)
 
     cache_entry_t entry;
     memset(&entry, 0xFF, sizeof(entry));
-    entry.magic        = CACHE_MAGIC_VALID;
+    entry.magic        = 0xFFFFFFFFU;
     entry.seq_id       = s_cache_next_seq;
     entry.timestamp_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
     entry.data_len     = (uint16_t)len;
@@ -309,7 +367,16 @@ esp_err_t edge_cache_push(const char *json, size_t len)
     entry.payload[len] = '\0';
     entry.crc32        = esp_rom_crc32_le(0, (const uint8_t *)entry.payload, len);
 
-    esp_err_t err = esp_partition_write(s_cache_part, s_cache_write_off, &entry, sizeof(entry));
+    /* Two-phase atomic commit: phase 1 writes metadata+payload, phase 2 commits magic */
+    const uint8_t *body_ptr = ((const uint8_t *)&entry) + sizeof(entry.magic);
+    esp_err_t err = esp_partition_write(s_cache_part,
+                                        s_cache_write_off + sizeof(entry.magic),
+                                        body_ptr,
+                                        sizeof(entry) - sizeof(entry.magic));
+    if (err == ESP_OK) {
+        uint32_t valid_magic = CACHE_MAGIC_VALID;
+        err = esp_partition_write(s_cache_part, s_cache_write_off, &valid_magic, sizeof(valid_magic));
+    }
     if (err == ESP_OK) {
         if (was_empty) {
             s_cache_read_off = s_cache_write_off;
@@ -359,6 +426,25 @@ uint32_t edge_cache_total_drained(void)
     return cnt;
 }
 
+uint32_t edge_cache_corrupt_count(void)
+{
+    xSemaphoreTake(s_flash_mutex, portMAX_DELAY);
+    uint32_t cnt = s_cache_corrupt_cnt;
+    xSemaphoreGive(s_flash_mutex);
+    return cnt;
+}
+
+static void invalidate_corrupt_cache_slot(uint32_t slot_off)
+{
+    uint32_t sent_magic = CACHE_MAGIC_SENT;
+    esp_err_t werr = esp_partition_write(s_cache_part, slot_off, &sent_magic, sizeof(sent_magic));
+    if (werr != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to invalidate corrupt cache slot at off=%lu (%s)",
+                 (unsigned long)slot_off, esp_err_to_name(werr));
+    }
+    s_cache_corrupt_cnt++;
+}
+
 esp_err_t edge_cache_peek(char *out_json, size_t max_len, size_t *out_len)
 {
     if (!out_json || !out_len) return ESP_ERR_INVALID_ARG;
@@ -385,16 +471,25 @@ esp_err_t edge_cache_peek(char *out_json, size_t max_len, size_t *out_len)
             continue;
         }
 
-        if (entry.magic != CACHE_MAGIC_VALID || entry.data_len >= sizeof(entry.payload) ||
-            entry.data_len >= max_len) {
+        if (entry.magic != CACHE_MAGIC_VALID || entry.data_len == 0 ||
+            entry.data_len >= sizeof(entry.payload)) {
+            if (entry.magic == CACHE_MAGIC_VALID) {
+                invalidate_corrupt_cache_slot(s_cache_read_off);
+            }
             s_cache_read_off = (s_cache_read_off + CACHE_ENTRY_SIZE) % s_cache_part->size;
             if (s_cache_pending_cnt > 0) s_cache_pending_cnt--;
             xSemaphoreGive(s_flash_mutex);
             return ESP_ERR_INVALID_STATE;
         }
 
+        if (entry.data_len >= max_len) {
+            xSemaphoreGive(s_flash_mutex);
+            return ESP_ERR_INVALID_SIZE;
+        }
+
         uint32_t calc_crc = esp_rom_crc32_le(0, (const uint8_t *)entry.payload, entry.data_len);
         if (calc_crc != entry.crc32) {
+            invalidate_corrupt_cache_slot(s_cache_read_off);
             s_cache_read_off = (s_cache_read_off + CACHE_ENTRY_SIZE) % s_cache_part->size;
             if (s_cache_pending_cnt > 0) s_cache_pending_cnt--;
             xSemaphoreGive(s_flash_mutex);
@@ -424,6 +519,10 @@ esp_err_t edge_cache_ack(void)
 
     uint32_t sent_magic = CACHE_MAGIC_SENT;
     esp_err_t err = esp_partition_write(s_cache_part, s_cache_read_off, &sent_magic, sizeof(sent_magic));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "edge_cache_ack write failed at off=%lu (%s)",
+                 (unsigned long)s_cache_read_off, esp_err_to_name(err));
+    }
     s_cache_read_off = (s_cache_read_off + CACHE_ENTRY_SIZE) % s_cache_part->size;
     if (s_cache_pending_cnt > 0) {
         s_cache_pending_cnt--;
@@ -458,9 +557,10 @@ esp_err_t edge_syslog_write(gw_log_level_t level, const char *msg)
 
     syslog_entry_t entry;
     memset(&entry, 0xFF, sizeof(entry));
-    entry.magic        = SYSLOG_MAGIC_VALID;
+    entry.magic        = SYSLOG_MAGIC_V2;
     entry.level        = (uint8_t)level;
-    entry.reserved     = 0;
+    entry.boot_id_lo   = (uint8_t)(s_boot_id & 0xFFU);
+    entry.seq_id       = s_log_next_seq;
     entry.timestamp_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
     strncpy(entry.msg, msg, sizeof(entry.msg) - 1);
     entry.msg[sizeof(entry.msg) - 1] = '\0';
@@ -472,6 +572,7 @@ esp_err_t edge_syslog_write(gw_log_level_t level, const char *msg)
             s_log_write_off = 0;
             s_log_wrapped = true;
         }
+        s_log_next_seq = (s_log_next_seq >= 0xFFFFFFFEU) ? 1U : (s_log_next_seq + 1U);
         s_log_valid_cnt++;
     }
 
@@ -516,9 +617,11 @@ size_t edge_syslog_read_reverse(uint32_t skip_newest,
         return 0;
     }
 
-    size_t out_idx  = 0;
-    uint32_t skipped = 0;
-    uint32_t off = s_log_write_off;
+    size_t   out_idx      = 0;
+    uint32_t skipped      = 0;
+    uint32_t off          = s_log_write_off;
+    bool     has_prev_seq = false;
+    uint32_t prev_seq     = 0;
 
     for (uint32_t step = 0; step < max_steps && out_idx < max_count; step++) {
         if (off == 0) {
@@ -534,9 +637,14 @@ size_t edge_syslog_read_reverse(uint32_t skip_newest,
         if (esp_partition_read(s_log_part, off, &raw, sizeof(raw)) != ESP_OK) {
             break;
         }
-        if (raw.magic != SYSLOG_MAGIC_VALID) {
+        if (raw.magic != SYSLOG_MAGIC_V2 || raw.seq_id == 0 || raw.seq_id == 0xFFFFFFFFU) {
             break;
         }
+        if (has_prev_seq && raw.seq_id >= prev_seq) {
+            break;
+        }
+        prev_seq     = raw.seq_id;
+        has_prev_seq = true;
 
         if (skipped < skip_newest) {
             skipped++;

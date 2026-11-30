@@ -81,6 +81,11 @@ uint32_t edge_cache_total_pushed(void);
 uint32_t edge_cache_total_drained(void);
 
 /**
+ * @brief Return cumulative count of corrupted/invalid cache slots invalidated since boot.
+ */
+uint32_t edge_cache_corrupt_count(void);
+
+/**
  * @brief Peek the oldest unacknowledged entry without erasing it.
  */
 esp_err_t edge_cache_peek(char *out_json, size_t max_len, size_t *out_len);

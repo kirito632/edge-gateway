@@ -12,7 +12,8 @@
 | `app_main` (双通道遥测、下行指令与 OTA 自检) | `main/app_main.c` | `tests/test_dual_channel_payload.py` + `idf.py build` + Wokwi/MQTT 手工验收 | m2-bus-concurrency / 2026-11-29 |
 | `modbus_rtu` (RS485 半双工互斥与异常帧解析) | `components/modbus_rtu/modbus_rtu.c` | `tests/test_modbus_protocol.py` + `tests/test_c_host_suite.py` + `idf.py build` | m2-bus-concurrency / 2026-11-29 |
 | `edge_config` (NVS 参数与 `boot_id` 持久化) | `components/edge_storage/edge_storage.c` | 无自动化（`idf.py build` + Wokwi/MQTTX 手工验收） | dual-channel-telemetry / 2026-11-29 |
-| `edge_cache` (NOR Flash 环形缓存 v2) | `components/edge_storage/edge_storage.c` | `tests/test_cache_ring_recovery.py`（宿主机 `unittest`） | cache-wrap-fix / 2026-11-23 |
+| `edge_cache` (NOR Flash 环形缓存 v2 两阶段提交) | `components/edge_storage/edge_storage.c` | `tests/test_cache_ring_recovery.py` + `tests/test_c_host_suite.py` | m3-atomic-storage / 2026-11-29 |
+| `edge_syslog` (NOR Flash 环形日志 v2) | `components/edge_storage/edge_storage.c` | `tests/test_c_host_suite.py` + `idf.py build` | m3-atomic-storage / 2026-11-29 |
 | `edge_ota` (双分区 OTA 与防变砖回滚) | `components/edge_ota/edge_ota.c` | 无自动化（`idf.py build` + Wokwi/MQTT 手工验收） | dual-ota-rollback / 2026-11-25 |
 
 ## 登记块
@@ -41,13 +42,21 @@
 - 跃迁: `DEFAULTS` + `edge_config_save` -> `PERSISTED`；`PERSISTED` + `edge_config_reset` -> `DEFAULTS`
 - 错误码: `ESP_ERR_INVALID_ARG`(参数越界或空指针)、`ESP_ERR_INVALID_STATE`(未初始化)、底层 NVS 错误码；写失败时 `app_main` 返回 `cmd_ack` `err:"nvs_save_failed"` 并写 `GW_LOG_ERROR`
 
-### 模块: `edge_cache` (NOR Flash 环形缓存 v2)
+### 模块: `edge_cache` (NOR Flash 环形缓存 v2 两阶段提交)
 - Owner: `components/edge_storage/edge_storage.c`（自定义 `cache` 分区，`128B` 定长槽位，`s_flash_mutex` 保护）
 - States: `EMPTY`(`pending==0`) `ACTIVE`(`0 < pending < max_slots`) `FULL`(`pending == max_slots`，允许 `read_off == write_off`)
-- 并发/防重/取消/幂等: 全接口受 `s_flash_mutex` 保护；逻辑删除通过 NOR 1→0 位清零（`0x5A5AA5A6` → `0x5A5AA500`）避免擦除；判空以 `s_cache_pending_cnt == 0` 为唯一判据。
-- 恢复: `scan_cache_partition()` 全分区扫描有效/已发记录的 `seq_id`：`max_seq` 定位 `write_off = (max_seq_off + 128) % size`（遇半写脏槽则对齐到下一扇区），`min_valid_seq` 定位最老未补传队头 `read_off`，彻底解决掉电回绕乱序。
+- 并发/防重/取消/幂等: 全接口受 `s_flash_mutex` 保护；`edge_cache_push()` 两阶段原子提交（先写 124B 元数据与载荷，再写 4B `CACHE_MAGIC_VALID`）；逻辑删除与坏槽位作废均通过 NOR 1→0 位清零（`0x5A5AA5A6` → `0x5A5AA500`）避免擦除；判空以 `s_cache_pending_cnt == 0` 为唯一判据。
+- 恢复: `scan_cache_partition()` 全分区扫描有效/已发记录的 `seq_id` 并校验有效槽位 CRC：`max_seq` 定位 `write_off = (max_seq_off + 128) % size`（整槽位非全 `0xFF` 的半写脏槽对齐到下一扇区），`min_valid_seq` 定位最老未补传队头 `read_off`；`edge_cache_peek()` 遇损坏/越界槽位在 Flash 位清零作废并累加 `edge_cache_corrupt_count()`。
 - 跃迁: `EMPTY` + `push` -> `ACTIVE`；`ACTIVE` + 写满 -> `FULL`；`FULL` + `push` -> 擦除最老扇区并推进 `read_off`；`peek` 遇 `SENT` 自动跳过
-- 错误码: `ESP_ERR_NOT_FOUND`(队空)、`ESP_ERR_INVALID_CRC`(载荷 CRC 损坏并跳过)、`ESP_ERR_INVALID_STATE`(记录头非法并跳过)、`ESP_ERR_INVALID_ARG`(空指针/超长)
+- 错误码: `ESP_ERR_NOT_FOUND`(队空)、`ESP_ERR_INVALID_CRC`(载荷 CRC 损坏并持久化作废)、`ESP_ERR_INVALID_STATE`(记录头非法并跳过/作废)、`ESP_ERR_INVALID_SIZE`(调用方缓冲不足)、`ESP_ERR_INVALID_ARG`(空指针/超长)
+
+### 模块: `edge_syslog` (NOR Flash 环形日志 v2)
+- Owner: `components/edge_storage/edge_storage.c`（自定义 `syslog` 分区，`64B` 定长槽位，`SYSLOG_MAGIC_V2=0xA55B` + 单调 `seq_id` + 截断 `boot_id_lo`）
+- States: `EMPTY`(`cnt==0`) `ACTIVE`(`!wrapped`) `WRAPPED`(`s_log_wrapped==true`)
+- 并发/防重/取消/幂等: 全接口受 `s_flash_mutex` 保护；旧版无序号 `0xA55A` 条目在冷启动时安全忽略并在后续擦写自然回收。
+- 恢复: `scan_syslog_partition()` 按全局最大有效 `seq_id` 定位 `s_log_write_off` 与 `s_log_wrapped`（整槽位非全 `0xFF` 脏槽对齐至下一扇区），消除满环停在扇区边界无 `0xFFFF` 空槽时的误重置缺陷。
+- 跃迁: `EMPTY` + `write` -> `ACTIVE`；写满回绕 -> `WRAPPED`；`read_reverse` 遇非 `V2` 或序号逆转停止
+- 错误码: `ESP_ERR_INVALID_STATE`(未初始化或参数空)、`ESP_ERR_INVALID_ARG`(`fmt` 为空)
 
 ### 模块: `edge_ota` (双分区 OTA 与防变砖回滚)
 - Owner: `components/edge_ota/edge_ota.c`（`s_ota_lock` 临界区保护 `s_ota_state`，独立任务 `edge_ota_task` Core 0 / 8KB 栈）

@@ -71,7 +71,7 @@
     - Hardware/Sim Gate: Wokwi 仿真 + MQTTX 连续下发 `set_relay` / `set_interval` 并切换 `[N]` 断网键，无 TWDT 复位或帧错乱
 
 - [ ] 3. NOR Flash 掉电原子提交、Syslog 恢复修复与异步日志落盘 (`M3`: `G3`)
-  - [ ] 3.1 实现 `edge_cache` 两阶段掉电原子写入与坏槽位持久化作废 ([design.md §2.3, §4](design.md))
+  - [x] 3.1 实现 `edge_cache` 两阶段掉电原子写入与坏槽位持久化作废 ([design.md §2.3, §4](design.md))
     - Meta: `Track: R | Redlines: #2, #6 | Verify: full | Depends on: 1.3`
     - Files: `components/edge_storage/edge_storage.c`, `components/edge_storage/include/edge_storage.h`, `tests/host_c/test_host_runner.c`, `tests/test_cache_ring_recovery.py` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -81,7 +81,7 @@
       - 在宿主机 C 单测中对单条写入全字节偏移范围做掉电中断故障注入，断言恢复后已确认数据不重发、已提交数据零丢失、`pending_count` 与实际可读条数严格一致。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
 
-  - [ ] 3.2 重构 `syslog` 条目序号结构以根治满环扇区边界冷启动恢复盲点 ([design.md §2.3, §3](design.md))
+  - [x] 3.2 重构 `syslog` 条目序号结构以根治满环扇区边界冷启动恢复盲点 ([design.md §2.3, §3](design.md))
     - Meta: `Track: R | Redlines: #2 | Verify: full | Depends on: 3.1`
     - Files: `components/edge_storage/edge_storage.c`, `components/edge_storage/include/edge_storage.h`, `tests/host_c/test_host_runner.c` (sync: `ai-workflow/STATES.md`)
     - Spec:

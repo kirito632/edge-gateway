@@ -109,8 +109,8 @@ class EdgeCacheModel:
         self.pending_cnt = pending_count
 
         if (self.write_off % FLASH_SECTOR_SIZE) != 0:
-            (next_magic,) = struct.unpack("<I", self.flash.read(self.write_off, 4))
-            if next_magic != 0xFFFFFFFF:
+            next_slot = self.flash.read(self.write_off, CACHE_ENTRY_SIZE)
+            if any(b != 0xFF for b in next_slot):
                 self.write_off = (
                     ((self.write_off // FLASH_SECTOR_SIZE) + 1) * FLASH_SECTOR_SIZE
                 ) % self.flash.size
@@ -141,8 +141,10 @@ class EdgeCacheModel:
         seq = self.next_seq
         crc = zlib.crc32(raw) & 0xFFFFFFFF
         padded = raw + b"\x00" + b"\xFF" * (108 - len(raw) - 1)
-        packed = ENTRY_STRUCT.pack(CACHE_MAGIC_VALID, seq, crc, 1000, len(raw), 0, padded)
-        self.flash.write(self.write_off, packed)
+        # Two-phase atomic commit: phase 1 writes body (magic=0xFFFFFFFF), phase 2 commits magic
+        packed = ENTRY_STRUCT.pack(0xFFFFFFFF, seq, crc, 1000, len(raw), 0, padded)
+        self.flash.write(self.write_off + 4, packed[4:])
+        self.flash.write(self.write_off, struct.pack("<I", CACHE_MAGIC_VALID))
 
         if was_empty:
             self.read_off = self.write_off
@@ -167,12 +169,15 @@ class EdgeCacheModel:
             if magic == CACHE_MAGIC_SENT:
                 self.read_off = (self.read_off + CACHE_ENTRY_SIZE) % self.flash.size
                 continue
-            if magic != CACHE_MAGIC_VALID or dlen >= 108:
+            if magic != CACHE_MAGIC_VALID or dlen == 0 or dlen >= 108:
+                if magic == CACHE_MAGIC_VALID:
+                    self.flash.write(self.read_off, struct.pack("<I", CACHE_MAGIC_SENT))
                 self.read_off = (self.read_off + CACHE_ENTRY_SIZE) % self.flash.size
                 self.pending_cnt = max(0, self.pending_cnt - 1)
                 return ("INVALID_STATE", None)
             data = payload[:dlen]
             if (zlib.crc32(data) & 0xFFFFFFFF) != crc:
+                self.flash.write(self.read_off, struct.pack("<I", CACHE_MAGIC_SENT))
                 self.read_off = (self.read_off + CACHE_ENTRY_SIZE) % self.flash.size
                 self.pending_cnt = max(0, self.pending_cnt - 1)
                 return ("INVALID_CRC", None)

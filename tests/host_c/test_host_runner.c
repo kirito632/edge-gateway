@@ -117,8 +117,8 @@ static void test_cache_wraparound_and_cold_boot_recovery(void)
     }
 
     uint32_t expected_pending = edge_cache_pending_count();
-    ASSERT_TRUE(expected_pending == total_slots - per_sector - 10U,
-                "pending matches wraparound sector overwrite minus acked");
+    ASSERT_EQ_U32(expected_pending, push_cnt - (2U * per_sector) - 10U,
+                  "pending matches wraparound sector overwrite minus acked");
 
     /* Simulate cold boot: re-scan Flash & increment boot_id */
     ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "cold boot re-init");
@@ -206,6 +206,116 @@ static void test_modbus_crc16_vectors(void)
     ASSERT_EQ_U32(modbus_crc16(&one, 1), ref_modbus_crc16_bitwise(&one, 1), "1-byte CRC16");
 }
 
+static void test_cache_two_phase_power_loss_all_offsets(void)
+{
+    /* Fault-inject partial writes across every byte offset 1..127 of a 128B slot */
+    for (uint32_t cut = 1; cut < 128U; cut++) {
+        shim_reset_all();
+        ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "init for power-loss cut");
+        const char *committed = "{\"seq\":1,\"ok\":1}";
+        ASSERT_EQ_ERR(edge_cache_push(committed, strlen(committed)), ESP_OK, "push committed");
+        ASSERT_EQ_ERR(edge_cache_push("{\"seq\":2,\"ok\":1}", 16U), ESP_OK, "push committed 2");
+        char peek_buf[128];
+        size_t peek_len = 0;
+        ASSERT_EQ_ERR(edge_cache_peek(peek_buf, sizeof(peek_buf), &peek_len), ESP_OK, "peek 1");
+        ASSERT_EQ_ERR(edge_cache_ack(), ESP_OK, "ack 1");
+
+        /* Simulate phase-1/phase-2 power loss at slot offset 256 (byte cut out of 128) */
+        uint8_t *mem = shim_get_cache_mem();
+        for (uint32_t b = 4U; b < cut; b++) {
+            mem[256U + b] = (uint8_t)(0x55U ^ (b & 0xFFU));
+        }
+        if (cut > 124U) {
+            /* Partial magic commit (only low bytes cleared, not full 0x5A5AA5A6) */
+            mem[256U] = 0xA6U;
+        }
+
+        /* Cold boot must keep seq 2, never resend seq 1, and skip dirty slot 256 */
+        ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "cold boot after cut");
+        ASSERT_EQ_U32(edge_cache_pending_count(), 1U, "only seq 2 pending");
+        ASSERT_EQ_ERR(edge_cache_peek(peek_buf, sizeof(peek_buf), &peek_len), ESP_OK, "peek seq 2");
+        ASSERT_TRUE(strcmp(peek_buf, "{\"seq\":2,\"ok\":1}") == 0, "seq 2 intact");
+        ASSERT_EQ_ERR(edge_cache_push("{\"seq\":3,\"ok\":1}", 16U), ESP_OK, "push after dirty slot");
+        ASSERT_EQ_U32(shim_nor_illegal_write_count(), 0U, "zero illegal NOR writes after dirty skip");
+    }
+
+    /* Corrupt slot invalidation: peek bit-clears to SENT so reboot does not recount */
+    shim_reset_all();
+    ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "init corrupt test");
+    ASSERT_EQ_ERR(edge_cache_push("{\"bad\":1}", 9U), ESP_OK, "push bad");
+    ASSERT_EQ_ERR(edge_cache_push("{\"good\":1}", 10U), ESP_OK, "push good");
+    uint8_t *mem = shim_get_cache_mem();
+    mem[20] ^= 0x01U; /* Flip 1 bit in payload of slot 0 (1->0 or 0->1 in RAM) */
+
+    char buf[128];
+    size_t len = 0;
+    ASSERT_EQ_ERR(edge_cache_peek(buf, sizeof(buf), &len), ESP_ERR_INVALID_CRC, "detect corrupt CRC");
+    ASSERT_EQ_U32(edge_cache_corrupt_count(), 1U, "corrupt count == 1");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 1U, "pending == 1");
+
+    ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "cold boot after corrupt invalidation");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 1U, "corrupt slot not recounted on reboot");
+    ASSERT_EQ_ERR(edge_cache_peek(buf, sizeof(buf), &len), ESP_OK, "peek surviving good");
+    ASSERT_TRUE(strcmp(buf, "{\"good\":1}") == 0, "good record intact");
+    ASSERT_EQ_U32(shim_nor_illegal_write_count(), 0U, "zero illegal NOR writes");
+}
+
+static void test_syslog_v2_sector_boundary_wrap_and_reverse_read(void)
+{
+    /* 1. Legacy v1 (0xA55A) entry ignored on cold boot */
+    shim_reset_all();
+    uint8_t *log_mem = shim_get_syslog_mem();
+    log_mem[0] = 0x5AU;
+    log_mem[1] = 0xA5U;
+    ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "init with legacy v1 syslog");
+    ASSERT_EQ_U32(edge_syslog_count(), 0U, "legacy v1 ignored");
+
+    /* 2. Underfilled ring + cold boot + reverse read */
+    for (uint32_t i = 1; i <= 10U; i++) {
+        ASSERT_EQ_ERR(edge_syslog_writef(GW_LOG_INFO, "msg-%lu", (unsigned long)i), ESP_OK, "syslog write");
+    }
+    ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "reboot underfilled syslog");
+    ASSERT_EQ_U32(edge_syslog_count(), 10U, "underfilled count == 10");
+
+    edge_syslog_record_t recs[5];
+    size_t n = edge_syslog_read_reverse(0U, recs, 5U);
+    ASSERT_EQ_U32((uint32_t)n, 5U, "read 5 newest");
+    ASSERT_TRUE(strcmp(recs[0].msg, "msg-10") == 0, "newest is msg-10");
+    ASSERT_TRUE(strcmp(recs[4].msg, "msg-6") == 0, "5th newest is msg-6");
+
+    /* 3. Full ring wrap stopping EXACTLY on a sector boundary (zero 0xFFFF slots anywhere) */
+    shim_reset_all();
+    ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "init full-wrap syslog");
+    const uint32_t total_slots = SHIM_SYSLOG_SIZE / 64U;      /* 16384 */
+    const uint32_t per_sector  = SHIM_SECTOR_SIZE / 64U;      /* 64 */
+    const uint32_t write_total = total_slots + (per_sector * 3U); /* wraps & stops at sector 3 boundary */
+    for (uint32_t i = 1; i <= write_total; i++) {
+        ASSERT_EQ_ERR(edge_syslog_writef(GW_LOG_WARN, "wrap-%lu", (unsigned long)i), ESP_OK, "syslog wrap");
+    }
+
+    /* Reboot twice to verify pointer & sequence continuity across multiple boots */
+    ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "reboot 1 at sector boundary");
+    ASSERT_EQ_U32(edge_syslog_count(), total_slots, "full ring count == total_slots");
+    n = edge_syslog_read_reverse(0U, recs, 2U);
+    ASSERT_EQ_U32((uint32_t)n, 2U, "read 2 newest after sector-boundary reboot");
+    char expected[32];
+    snprintf(expected, sizeof(expected), "wrap-%lu", (unsigned long)write_total);
+    ASSERT_TRUE(strcmp(recs[0].msg, expected) == 0, "newest preserved at sector boundary");
+
+    /* Paginated reverse read across sector boundary */
+    n = edge_syslog_read_reverse(per_sector - 1U, recs, 3U);
+    ASSERT_EQ_U32((uint32_t)n, 3U, "paginated read across sector boundary");
+    snprintf(expected, sizeof(expected), "wrap-%lu", (unsigned long)(write_total - (per_sector - 1U)));
+    ASSERT_TRUE(strcmp(recs[0].msg, expected) == 0, "paginated offset matches");
+
+    ASSERT_EQ_ERR(edge_syslog_write(GW_LOG_ERROR, "post-boot-log"), ESP_OK, "write after boundary reboot");
+    ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "reboot 2");
+    n = edge_syslog_read_reverse(0U, recs, 1U);
+    ASSERT_EQ_U32((uint32_t)n, 1U, "read post-boot newest");
+    ASSERT_TRUE(strcmp(recs[0].msg, "post-boot-log") == 0, "post-boot log at head");
+    ASSERT_EQ_U32(shim_nor_illegal_write_count(), 0U, "zero illegal NOR writes in syslog");
+}
+
 int main(void)
 {
     test_cache_basic_and_nor_bitclear();
@@ -213,11 +323,13 @@ int main(void)
     test_cache_exact_full_ring_cold_boot();
     test_nvs_wear_protection_and_factory_reset();
     test_modbus_crc16_vectors();
+    test_cache_two_phase_power_loss_all_offsets();
+    test_syslog_v2_sector_boundary_wrap_and_reverse_read();
 
     if (s_failures != 0) {
         fprintf(stderr, "Host C suite failed with %d failure(s).\n", s_failures);
         return 1;
     }
-    printf("Host C suite: all 5 test groups PASSED.\n");
+    printf("Host C suite: all 7 test groups PASSED.\n");
     return 0;
 }
