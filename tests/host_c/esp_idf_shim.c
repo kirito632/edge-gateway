@@ -27,6 +27,15 @@ static uint32_t s_illegal_nor_writes = 0;
 static uint32_t s_erase_count        = 0;
 static uint32_t s_nvs_commits        = 0;
 static int64_t  s_time_us            = 1000000LL;
+static bool     s_ota_pending_verify = false;
+
+static const esp_partition_t s_ota_running_part = {
+    .type    = ESP_PARTITION_TYPE_APP,
+    .subtype = 0x10,
+    .address = 0x20000,
+    .size    = 0x280000,
+    .label   = "ota_0",
+};
 
 /* ---- Simulated Mutex ---- */
 typedef struct {
@@ -542,6 +551,7 @@ void shim_reset_all(void)
     s_erase_count        = 0;
     s_nvs_commits        = 0;
     s_time_us            = 1000000LL;
+    s_ota_pending_verify = false;
 }
 
 void shim_set_time_ms(uint32_t ms)
@@ -577,4 +587,23 @@ uint8_t *shim_get_cache_mem(void)
 uint8_t *shim_get_syslog_mem(void)
 {
     return s_syslog_mem;
+}
+
+const esp_partition_t *esp_ota_get_running_partition(void)
+{
+    return &s_ota_running_part;
+}
+
+esp_err_t esp_ota_get_state_partition(const esp_partition_t *partition, esp_ota_img_states_t *ota_state)
+{
+    if (!partition || !ota_state) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *ota_state = s_ota_pending_verify ? ESP_OTA_IMG_PENDING_VERIFY : ESP_OTA_IMG_VALID;
+    return ESP_OK;
+}
+
+void shim_set_ota_pending_verify(bool pending)
+{
+    s_ota_pending_verify = pending;
 }

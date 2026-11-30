@@ -63,6 +63,15 @@ menu "Edge Gateway Configuration"
         help
             Maximum time to wait for broker PUBACK before treating a QoS1 publish as failed.
 
+    config GATEWAY_HISTORY_BATCH_SIZE
+        int "History Backfill Max Batch Size (1 = single JSON, >1 = JSON array)"
+        default 1
+        range 1 16
+        help
+            Maximum number of cached v3 records packed into one QoS1 history MQTT
+            publish during offline backfill. Set to 1 to keep the original single
+            JSON object contract; set >1 for high-throughput batch array backfill.
+
     config GATEWAY_RS485_TX_PIN
         int "RS485 UART TX GPIO"
         default 17

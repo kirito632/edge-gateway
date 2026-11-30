@@ -19,6 +19,7 @@ SHIM_FORWARD_HEADERS = (
     "esp_timer.h",
     "esp_log.h",
     "esp_random.h",
+    "esp_ota_ops.h",
     "nvs.h",
     "nvs_flash.h",
     "sdkconfig.h",

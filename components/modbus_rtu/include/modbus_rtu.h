@@ -25,6 +25,7 @@ typedef struct {
     float humidity;
     float light_lux;
     uint32_t timestamp_ms;
+    uint8_t  quality_mask;
 } gateway_telemetry_t;
 
 /**
@@ -53,6 +54,11 @@ esp_err_t modbus_write_single_register(uint8_t addr, uint16_t reg_addr, uint16_t
  * @brief Return the last confirmed relay coil/register state (0 = OFF, 1 = ON).
  */
 bool modbus_get_relay_state(void);
+
+/**
+ * @brief Return sensor online bitmask (bit0=temp/humi slave, bit1=light slave).
+ */
+uint8_t modbus_get_quality_mask(void);
 
 /**
  * @brief Poll all configured Modbus slaves and populate telemetry snapshot.

@@ -30,6 +30,17 @@ typedef struct {
     char           msg[56];
 } edge_syslog_record_t;
 
+typedef struct {
+    uint32_t boot_id;
+    uint32_t seq;
+    uint32_t timestamp_ms;
+    float    temperature;
+    float    humidity;
+    float    light_lux;
+    bool     relay_state;
+    uint8_t  quality_mask;
+} edge_telemetry_record_t;
+
 /**
  * @brief Initialize NVS, Flash partitions (cache + syslog) and FreeRTOS mutexes.
  */
@@ -94,6 +105,37 @@ esp_err_t edge_cache_peek(char *out_json, size_t max_len, size_t *out_len);
  * @brief Mark the oldest entry as sent via NOR Flash bit-clearing (logical delete).
  */
 esp_err_t edge_cache_ack(void);
+
+/**
+ * @brief Push a structured telemetry record into the offline Flash ring buffer (v3 binary or v2 compat).
+ */
+esp_err_t edge_cache_push_record(const edge_telemetry_record_t *rec);
+
+/**
+ * @brief Peek up to max_count oldest unacknowledged v3 records in FIFO order.
+ *        Returns ESP_ERR_NOT_SUPPORTED when the cache is in v2 compatibility mode.
+ */
+esp_err_t edge_cache_peek_batch(edge_telemetry_record_t *out_recs, size_t max_count, size_t *out_count);
+
+/**
+ * @brief Mark up to count oldest v3 entries as sent via NOR Flash bit-clearing.
+ */
+esp_err_t edge_cache_ack_n(size_t count);
+
+/**
+ * @brief Return true if the cache is currently operating in compact v3 binary mode.
+ */
+bool edge_cache_is_v3_active(void);
+
+/**
+ * @brief Return bytes read from Flash during the most recent cold-boot cache scan.
+ */
+uint32_t edge_cache_last_scan_bytes(void);
+
+/**
+ * @brief Return duration in microseconds of the most recent cold-boot cache scan.
+ */
+uint32_t edge_cache_last_scan_us(void);
 
 /**
  * @brief Append a structured log entry into the async syslog queue (non-blocking).

@@ -29,10 +29,13 @@ def format_telemetry_json(
     light: float,
     relay: int,
     ts_ms: int,
+    quality_mask: int | None = None,
 ) -> str:
+    q_part = f',"q":{quality_mask}' if quality_mask is not None else ""
     return (
         f'{{"boot":{boot_id},"seq":{seq},"temp":{temp:.1f},'
-        f'"humi":{humi:.1f},"light":{light:.0f},"relay":{1 if relay else 0},"ts":{ts_ms}}}'
+        f'"humi":{humi:.1f},"light":{light:.0f},"relay":{1 if relay else 0},'
+        f'"ts":{ts_ms}{q_part}}}'
     )
 
 
@@ -105,6 +108,21 @@ class TestDualChannelTelemetry(unittest.TestCase):
         status, peeked = cache.peek()
         self.assertEqual(status, "OK")
         self.assertEqual(peeked, payload)
+
+    def test_telemetry_json_with_quality_fits_in_mqtt_128b_buf(self):
+        payload = format_telemetry_json(
+            boot_id=0xFFFFFFFF,
+            seq=0xFFFFFFFF,
+            temp=-99.9,
+            humi=100.0,
+            light=99999.0,
+            relay=1,
+            ts_ms=0xFFFFFFFF,
+            quality_mask=3,
+        )
+        self.assertLessEqual(len(payload.encode("utf-8")), 127)
+        parsed = json.loads(payload)
+        self.assertEqual(parsed["q"], 3)
 
     def test_offline_backfill_preserves_strict_history_fifo_while_live_stays_realtime(self):
         flash = MockNorFlashPartition(num_sectors=2)

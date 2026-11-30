@@ -316,7 +316,7 @@ esp_err_t net_mqtt_publish_qos0(const char *topic, const char *payload)
     if (!net_mqtt_is_connected() || !s_mqtt_client) {
         return ESP_ERR_INVALID_STATE;
     }
-    int msg_id = esp_mqtt_client_publish(s_mqtt_client, topic, payload, 0, 0, 0);
+    int msg_id = esp_mqtt_client_enqueue(s_mqtt_client, topic, payload, 0, 0, 0, true);
     return (msg_id >= 0) ? ESP_OK : ESP_FAIL;
 }
 

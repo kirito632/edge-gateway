@@ -296,6 +296,18 @@ bool modbus_get_relay_state(void)
     return s_relay_state;
 }
 
+uint8_t modbus_get_quality_mask(void)
+{
+    uint8_t mask = 0;
+    size_t dev_cnt = sizeof(s_dev_list) / sizeof(s_dev_list[0]);
+    for (size_t i = 0; i < dev_cnt && i < 8U; i++) {
+        if (s_dev_list[i].online) {
+            mask |= (uint8_t)(1U << i);
+        }
+    }
+    return mask;
+}
+
 void modbus_poll_all(gateway_telemetry_t *out_telemetry)
 {
 #if defined(CONFIG_GATEWAY_SIMULATE_SENSOR) || defined(SIMULATE_SENSOR)
@@ -326,6 +338,7 @@ void modbus_poll_all(gateway_telemetry_t *out_telemetry)
         out_telemetry->humidity     = humi;
         out_telemetry->light_lux    = light;
         out_telemetry->timestamp_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
+        out_telemetry->quality_mask = modbus_get_quality_mask();
     }
 #else
     uint16_t regs[8] = {0};
@@ -357,6 +370,7 @@ void modbus_poll_all(gateway_telemetry_t *out_telemetry)
         out_telemetry->humidity     = s_dev_list[0].val2;
         out_telemetry->light_lux    = s_dev_list[1].val1;
         out_telemetry->timestamp_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
+        out_telemetry->quality_mask = modbus_get_quality_mask();
     }
 #endif
 }

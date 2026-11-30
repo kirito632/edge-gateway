@@ -8,27 +8,27 @@
 
 | 模块 | 状态所有者 | 守护测试 / 验证方式 | 最近变更 |
 |---|---|---|---|
-| `net_mqtt` (QoS0 实时直发、QoS1 PUBACK & 下行订阅) | `components/net_mqtt/net_mqtt.c` | 无自动化（`idf.py build` + Wokwi/MQTTX 手工验收） | m2-bus-concurrency / 2026-11-29 |
-| `app_main` (双通道遥测、下行指令与 OTA 自检) | `main/app_main.c` | `tests/test_dual_channel_payload.py` + `idf.py build` + Wokwi/MQTT 手工验收 | m2-bus-concurrency / 2026-11-29 |
-| `modbus_rtu` (RS485 半双工互斥与异常帧解析) | `components/modbus_rtu/modbus_rtu.c` | `tests/test_modbus_protocol.py` + `tests/test_c_host_suite.py` + `idf.py build` | m2-bus-concurrency / 2026-11-29 |
+| `net_mqtt` (QoS0 非阻塞直发、QoS1 PUBACK & 下行订阅) | `components/net_mqtt/net_mqtt.c` | 无自动化（`idf.py build` + Wokwi/MQTTX 手工验收） | m4-compact-cache / 2026-11-30 |
+| `app_main` (双通道遥测、批量补传与 OTA 自检) | `main/app_main.c` | `tests/test_dual_channel_payload.py` + `idf.py build` + Wokwi/MQTT 手工验收 | m4-compact-cache / 2026-11-30 |
+| `modbus_rtu` (RS485 半双工互斥、异常帧与在线质量掩码) | `components/modbus_rtu/modbus_rtu.c` | `tests/test_modbus_protocol.py` + `tests/test_c_host_suite.py` + `idf.py build` | m4-compact-cache / 2026-11-30 |
 | `edge_config` (NVS 参数与 `boot_id` 持久化) | `components/edge_storage/edge_storage.c` | `tests/test_c_host_suite.py` + `idf.py build` | m3-async-syslog / 2026-11-30 |
-| `edge_cache` (NOR Flash 环形缓存 v2 两阶段提交) | `components/edge_storage/edge_storage.c` | `tests/test_cache_ring_recovery.py` + `tests/test_c_host_suite.py` | m3-atomic-storage / 2026-11-29 |
+| `edge_cache` (NOR Flash 紧凑缓存 v3 与 v2 兼容) | `components/edge_storage/edge_storage.c` | `tests/test_cache_ring_recovery.py` + `tests/test_c_host_suite.py` | m4-compact-cache / 2026-11-30 |
 | `edge_syslog` (NOR Flash 异步环形日志 v2) | `components/edge_storage/edge_storage.c` | `tests/test_c_host_suite.py` + `idf.py build` | m3-async-syslog / 2026-11-30 |
 | `edge_ota` (双分区 OTA 与防变砖回滚) | `components/edge_ota/edge_ota.c` | 无自动化（`idf.py build` + Wokwi/MQTT 手工验收） | dual-ota-rollback / 2026-11-25 |
 
 ## 登记块
 
-### 模块: `net_mqtt` (QoS0 实时直发、QoS1 PUBACK & 下行订阅)
+### 模块: `net_mqtt` (QoS0 非阻塞直发、QoS1 PUBACK & 下行订阅)
 - Owner: `components/net_mqtt/net_mqtt.c`（单例 `s_mqtt_client` + `s_pub_mutex` + `s_puback_sem` + `s_puback_lock`）
 - States: `IDLE`(未发布/无 in-flight `s_pending_msg_id == -1`) `IN_FLIGHT`(等待匹配 `msg_id` 的 `MQTT_EVENT_PUBLISHED`) `ABORTED`(断连/错误/模拟断网提前唤醒)
-- 并发/防重/取消/幂等: `net_mqtt_publish_qos0()` 绕开 `s_pub_mutex` 非阻塞直发实时快照；`net_mqtt_publish_qos1_sync()` 由 `s_pub_mutex` 序列化，`s_puback_lock` 临界区配合 `s_last_puback_msg_id` 防止 `publish()` 返回前已收到 PUBACK 导致的唤醒丢失。
+- 并发/防重/取消/幂等: `net_mqtt_publish_qos0()` 改用 `esp_mqtt_client_enqueue(..., store=true)` 绕开 `s_pub_mutex` 非阻塞入队；`net_mqtt_publish_qos1_sync()` 由 `s_pub_mutex` 序列化，`s_puback_lock` 临界区配合 `s_last_puback_msg_id` 防止 `publish()` 返回前已收到 PUBACK 导致的唤醒丢失。
 - 恢复: `MQTT_EVENT_DISCONNECTED` / `MQTT_EVENT_ERROR` / `WIFI_EVENT_STA_DISCONNECTED` / `net_mqtt_set_sim_offline(true)` 立即调用 `abort_pending_puback()` 释放等待方；重连进入 `MQTT_EVENT_CONNECTED` 时自动 QoS1 续订 `s_cmd_topic`。
 - 跃迁: `IDLE` + `publish_qos1_sync` -> `IN_FLIGHT`；`IN_FLIGHT` + `MQTT_EVENT_PUBLISHED(msg_id匹配)` -> `IDLE`(`ESP_OK`)；`IN_FLIGHT` + `DISCONNECTED/SIM_OFFLINE` -> `IDLE`(`ESP_ERR_INVALID_STATE`)；`IN_FLIGHT` + `ERROR` -> `IDLE`(`ESP_FAIL`)；`IN_FLIGHT` + 超时 -> `IDLE`(`ESP_ERR_TIMEOUT`)；`publish_qos0` 无状态切换直接返回入队结果
 - 错误码: `ESP_ERR_INVALID_ARG`: 空指针或 `timeout_ms==0`；`ESP_ERR_INVALID_STATE`: 未联网/模拟断网/等待期间断连；`ESP_ERR_TIMEOUT`: 获取锁或等待 PUBACK 超时；`ESP_FAIL`: `esp_mqtt_client_publish` 入队失败或 MQTT 错误
 
-### 模块: `app_main` (双通道遥测、下行指令与 OTA 自检)
+### 模块: `app_main` (双通道遥测、批量补传与 OTA 自检)
 - Owner: `main/app_main.c`（`s_live_queue` 深度 1 覆写、`s_history_queue` 深度 16 FIFO、`s_cmd_queue` 深度 4 / 384B；Core 0 `mqtt_live_task` + `mqtt_upload_task`）
-- States: 每次采样生成同源 `(boot_id, seq)`：实时通道经 `mqtt_live_task` 非阻塞 QoS0 发往 `CONFIG_GATEWAY_MQTT_LIVE_TOPIC`（不写 Flash）；历史通道在断网或 `edge_cache_has_data()` 为真时统一入 Flash 队尾保持严格 FIFO，仅在 `net_mqtt_publish_qos1_sync(CONFIG_GATEWAY_MQTT_HISTORY_TOPIC, ...) == ESP_OK` 时执行 `edge_cache_ack()`（At-Least-Once）。上电若为 `PENDING_VERIFY`，由 `check_ota_self_test()` 监控 `s_sensor_task_alive && s_mqtt_task_alive && s_live_task_alive && net_mqtt_is_wifi_connected()`。
+- States: 每次采样生成同源 `(boot_id, seq)` 与传感器质量掩码 `"q"`：实时通道经 `mqtt_live_task` 非阻塞 QoS0 发往 `CONFIG_GATEWAY_MQTT_LIVE_TOPIC`；历史通道在断网或 `edge_cache_has_data()` 为真时经 `edge_cache_push_record()` 入 Flash 队尾；补传时按 `CONFIG_GATEWAY_HISTORY_BATCH_SIZE`（默认 `1` 保持单对象 JSON，`>1` 打包 JSON 数组）单次 QoS1 发布，仅在 PUBACK 后执行 `edge_cache_ack_n()`（v2 兼容期走 `edge_cache_peek()`/`edge_cache_ack()`）。上电若为 `PENDING_VERIFY`，由 `check_ota_self_test()` 监控 `s_sensor_task_alive && s_mqtt_task_alive && s_live_task_alive && net_mqtt_is_wifi_connected()`。
 - 并发/防重/取消/幂等: `sensor_poll_task` 按绝对唤醒时刻推进采样节拍（`<= 500ms` 分片喂狗并响应 `s_poll_interval_ms` 动态调小），非阻塞写 `s_live_queue`（覆写）与 `s_history_queue`（队满丢弃并记 `GW_LOG_WARN` + 累加 `s_cache_drop_cnt`）；在线直发失败回退 `edge_cache_push()` 失败时记 `GW_LOG_ERROR` 并累加 `s_cache_drop_cnt`；`on_mqtt_cmd` 回调非阻塞 `xQueueSend(..., 0)` 解耦；三任务均接入 TWDT(20s) 分片喂狗；`s_ota_self_test_done` 保证自检确认/超时回滚单次执行。
 - 恢复: 非法 JSON / 未知 `cmd` / 参数越界不崩溃，回传 `{"ok":false,"err":"..."}` 并写 `syslog`；`reboot`/`rollback` 先同步发回执再延迟 500ms 重启/回滚；自检超 `CONFIG_GATEWAY_OTA_SELF_TEST_TIMEOUT_S` 未通过触发回滚重启。
 - 跃迁: `MQTT_EVENT_DATA` -> `s_cmd_queue` -> `handle_single_command` -> `publish_cmd_ack(CONFIG_GATEWAY_MQTT_ACK_TOPIC)`；`ota` 异步完成后经 `on_ota_done` 上报 `cmd:"ota_result"`。
@@ -42,13 +42,13 @@
 - 跃迁: `DEFAULTS` + `edge_config_save` -> `PERSISTED`；`PERSISTED` + `edge_config_reset` -> `DEFAULTS`
 - 错误码: `ESP_ERR_INVALID_ARG`(参数越界或空指针)、`ESP_ERR_INVALID_STATE`(未初始化)、底层 NVS 错误码；写失败时 `app_main` 返回 `cmd_ack` `err:"nvs_save_failed"` 并写 `GW_LOG_ERROR`
 
-### 模块: `edge_cache` (NOR Flash 环形缓存 v2 两阶段提交)
-- Owner: `components/edge_storage/edge_storage.c`（自定义 `cache` 分区，`128B` 定长槽位，`s_flash_mutex` 保护）
-- States: `EMPTY`(`pending==0`) `ACTIVE`(`0 < pending < max_slots`) `FULL`(`pending == max_slots`，允许 `read_off == write_off`)
-- 并发/防重/取消/幂等: 全接口受 `s_flash_mutex` 保护；`edge_cache_push()` 两阶段原子提交（先写 124B 元数据与载荷，再写 4B `CACHE_MAGIC_VALID`）；逻辑删除与坏槽位作废均通过 NOR 1→0 位清零（`0x5A5AA5A6` → `0x5A5AA500`）避免擦除；判空以 `s_cache_pending_cnt == 0` 为唯一判据。
-- 恢复: `scan_cache_partition()` 全分区扫描有效/已发记录的 `seq_id` 并校验有效槽位 CRC：`max_seq` 定位 `write_off = (max_seq_off + 128) % size`（整槽位非全 `0xFF` 的半写脏槽对齐到下一扇区），`min_valid_seq` 定位最老未补传队头 `read_off`；`edge_cache_peek()` 遇损坏/越界槽位在 Flash 位清零作废并累加 `edge_cache_corrupt_count()`。
-- 跃迁: `EMPTY` + `push` -> `ACTIVE`；`ACTIVE` + 写满 -> `FULL`；`FULL` + `push` -> 擦除最老扇区并推进 `read_off`；`peek` 遇 `SENT` 自动跳过
-- 错误码: `ESP_ERR_NOT_FOUND`(队空)、`ESP_ERR_INVALID_CRC`(载荷 CRC 损坏并持久化作废)、`ESP_ERR_INVALID_STATE`(记录头非法并跳过/作废)、`ESP_ERR_INVALID_SIZE`(调用方缓冲不足)、`ESP_ERR_INVALID_ARG`(空指针/超长)
+### 模块: `edge_cache` (NOR Flash 紧凑缓存 v3 与 v2 兼容)
+- Owner: `components/edge_storage/edge_storage.c`（自定义 `cache` 分区，v3 为 `32B` 定长槽位 / `128` 槽每扇区，v2 为 `128B` 定长槽位，`s_flash_mutex` 保护）
+- States: `EMPTY`(`pending==0`) `ACTIVE`(`0 < pending < max_slots`) `FULL`(`pending == max_slots`)；运行模式分 `V2_COMPAT`（存在未排空 v2 或 OTA `PENDING_VERIFY`）与 `V3_COMPACT`（`edge_cache_is_v3_active()==true`）
+- 并发/防重/取消/幂等: 全接口受 `s_flash_mutex` 保护；v2/v3 均采用两阶段原子提交（先写体部再写 `0x5A5AA5A6`/`0x5A5AA5B6`），逻辑删除与坏槽位作废均通过 NOR 1→0 位清零（`0x5A5AA500`）；`edge_cache_peek_batch()` + `edge_cache_ack_n()` 支持批量 FIFO 读取与确认；判空以 `s_cache_pending_cnt == 0` 为唯一判据。
+- 恢复: `scan_cache_partition()` 采用扇区头索引扫描（先读 256 个扇区首 32B，再仅细扫尾扇区与最新 `SENT` 候选扇区）恢复 `write_off`、`read_off` 与 `pending_count`；v2 排空且固件非 `PENDING_VERIFY` 后在下一扇区边界自动切至 v3。
+- 跃迁: `EMPTY` + `push_record` -> `ACTIVE`；`ACTIVE` + 写满 -> `FULL`；`V2_COMPAT` + `pending==0 && !PENDING_VERIFY` -> `V3_COMPACT`
+- 错误码: `ESP_ERR_NOT_FOUND`(队空)、`ESP_ERR_NOT_SUPPORTED`(`V2_COMPAT` 下调用 `peek_batch`)、`ESP_ERR_INVALID_CRC`(载荷 CRC 损坏并持久化作废)、`ESP_ERR_INVALID_STATE`(记录头非法)、`ESP_ERR_INVALID_SIZE`(调用方缓冲不足)、`ESP_ERR_INVALID_ARG`(空指针/超长)
 
 ### 模块: `edge_syslog` (NOR Flash 异步环形日志 v2)
 - Owner: `components/edge_storage/edge_storage.c`（自定义 `syslog` 分区，`64B` 定长槽位，`SYSLOG_MAGIC_V2=0xA55B` + 单调 `seq_id` + 截断 `boot_id_lo`；有界队列 `s_log_queue` 深度 `32` + Core 0 低优先级 `syslog_wr` 后台任务 + `s_flash_mutex`）

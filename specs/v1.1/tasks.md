@@ -108,8 +108,8 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: Wokwi 仿真触发断网缓存、切换 `[P]`/`[U]`/`[D]` 查看 Syslog 并执行重启恢复验证
 
-- [ ] 4. 紧凑缓存 v3、冷启动加速与高吞吐批量补传 (`M4`: `G4`)
-  - [ ] 4.1 引入紧凑二进制缓存格式 v3、扇区头索引加速扫描与 v2 无损排空兼容 ([design.md §2.4, §3, §4](design.md))
+- [x] 4. 紧凑缓存 v3、冷启动加速与高吞吐批量补传 (`M4`: `G4`)
+  - [x] 4.1 引入紧凑二进制缓存格式 v3、扇区头索引加速扫描与 v2 无损排空兼容 ([design.md §2.4, §3, §4](design.md))
     - Meta: `Track: R | Redlines: #2, #6 | Verify: full | Depends on: 3.4`
     - Files: `components/edge_storage/include/edge_storage.h`, `components/edge_storage/edge_storage.c`, `tests/host_c/test_host_runner.c` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -118,7 +118,7 @@
       - 升级兼容与防回滚保护：冷启动若检测到未排空的 v2 待传槽位，或当前固件处于 OTA `PENDING_VERIFY` 状态，继续以 v2 兼容模式排空/追加，待 v2 排空且固件已确认有效后再在扇区边界切换至 v3。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
 
-  - [ ] 4.2 实现批量 Peek/Ack 接口、历史通道批量补传与实时通道非阻塞入队 ([design.md §2.4, §3, §4](design.md))
+  - [x] 4.2 实现批量 Peek/Ack 接口、历史通道批量补传与实时通道非阻塞入队 ([design.md §2.4, §3, §4](design.md))
     - Meta: `Track: R | Redlines: #1, #5, #6 | Verify: full | Depends on: 4.1`
     - Files: `components/edge_storage/include/edge_storage.h`, `components/edge_storage/edge_storage.c`, `components/net_mqtt/net_mqtt.c`, `main/Kconfig.projbuild`, `main/app_main.c` (sync: `ai-workflow/STATES.md`, `sdkconfig.defaults`, `tests/test_dual_channel_payload.py`)
     - Spec:
@@ -128,7 +128,7 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: 在 4.3 Checkpoint 实测断网积压恢复后的补传吞吐（条/秒）与清空耗时对比
 
-  - [ ] 4.3 Checkpoint — M4 补传吞吐、Flash 擦写与冷启动耗时基准收口
+  - [x] 4.3 Checkpoint — M4 补传吞吐、Flash 擦写与冷启动耗时基准收口
     - Meta: `Track: N | Redlines: none | Verify: full | Depends on: 4.1, 4.2`
     - Files: none
     - Spec:

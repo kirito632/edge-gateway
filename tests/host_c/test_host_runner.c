@@ -348,6 +348,116 @@ static void test_async_syslog_queue_drop_and_flush(void)
     ASSERT_TRUE(strcmp(newest.msg, "q-32") == 0, "newest is q-32");
 }
 
+static void test_cache_v3_compact_capacity_and_batch_fifo(void)
+{
+    shim_reset_all();
+    ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "init v3 test");
+    ASSERT_TRUE(edge_cache_is_v3_active(), "v3 active on clean valid boot");
+    /* Empty partition sector-header scan reads 256*32 + 128 = 8320 bytes (vs 1MB full scan) */
+    ASSERT_TRUE(edge_cache_last_scan_bytes() <= 16384U, "empty cold-boot scan <= 16KB");
+
+    /* Push 300 records: 32B/slot -> 128/sector -> only 3 sector erases (v2 would take 10 erases) */
+    for (uint32_t i = 1; i <= 300U; i++) {
+        edge_telemetry_record_t rec = {
+            .boot_id      = 7U,
+            .seq          = i,
+            .timestamp_ms = 1000U + i * 100U,
+            .temperature  = 24.5f + (float)(i % 10U) * 0.1f,
+            .humidity     = 55.0f,
+            .light_lux    = (float)(500U + i),
+            .relay_state  = (i % 2U) == 0U,
+            .quality_mask = (uint8_t)(i & 0x03U),
+        };
+        ASSERT_EQ_ERR(edge_cache_push_record(&rec), ESP_OK, "push v3 record");
+    }
+    ASSERT_EQ_U32(edge_cache_pending_count(), 300U, "300 v3 records pending");
+    ASSERT_EQ_U32(shim_flash_erase_count(), 3U, "300 v3 records need only 3 sector erases");
+
+    /* Batch peek 16 & ack 16 */
+    edge_telemetry_record_t batch[16];
+    size_t got = 0;
+    ASSERT_EQ_ERR(edge_cache_peek_batch(batch, 16U, &got), ESP_OK, "peek batch 16");
+    ASSERT_EQ_U32((uint32_t)got, 16U, "got 16 records");
+    for (size_t i = 0; i < got; i++) {
+        ASSERT_EQ_U32(batch[i].seq, (uint32_t)(i + 1U), "batch FIFO seq");
+        ASSERT_EQ_U32(batch[i].quality_mask, (uint32_t)((i + 1U) & 0x03U), "quality_mask preserved");
+    }
+    ASSERT_EQ_ERR(edge_cache_ack_n(16U), ESP_OK, "ack 16");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 284U, "284 remaining after ack 16");
+
+    /* Cold boot recovery via sector-header index scan */
+    ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "reboot v3");
+    ASSERT_TRUE(edge_cache_is_v3_active(), "v3 remains active");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 284U, "284 pending after reboot");
+    ASSERT_TRUE(edge_cache_last_scan_bytes() <= 20480U, "sector-header scan reads <= 20KB");
+
+    ASSERT_EQ_ERR(edge_cache_peek_batch(batch, 4U, &got), ESP_OK, "peek after reboot");
+    ASSERT_EQ_U32((uint32_t)got, 4U, "got 4 after reboot");
+    ASSERT_EQ_U32(batch[0].seq, 17U, "first after reboot is seq 17");
+    ASSERT_EQ_U32(shim_nor_illegal_write_count(), 0U, "zero illegal NOR writes in v3");
+}
+
+static void test_cache_v2_to_v3_upgrade_and_pending_verify_guard(void)
+{
+    shim_reset_all();
+    ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "init v2->v3 test");
+    ASSERT_EQ_ERR(edge_cache_push("{\"seq\":1}", 9U), ESP_OK, "push legacy v2 #1");
+    ASSERT_EQ_ERR(edge_cache_push("{\"seq\":2}", 9U), ESP_OK, "push legacy v2 #2");
+
+    /* Simulate OTA reboot into PENDING_VERIFY with un-drained v2 records */
+    shim_set_ota_pending_verify(true);
+    ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "reboot into PENDING_VERIFY with v2");
+    ASSERT_TRUE(!edge_cache_is_v3_active(), "v2 compat active while v2 pending + PENDING_VERIFY");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 2U, "2 v2 pending");
+
+    /* Structured push while in v2 compat writes v2 JSON */
+    edge_telemetry_record_t r3 = {
+        .boot_id = 2U, .seq = 3U, .timestamp_ms = 3000U,
+        .temperature = 26.0f, .humidity = 50.0f, .light_lux = 400.0f,
+        .relay_state = true, .quality_mask = 0x03U,
+    };
+    ASSERT_EQ_ERR(edge_cache_push_record(&r3), ESP_OK, "push_record in v2 compat");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 3U, "3 v2 pending");
+
+    /* Drain all 3 v2 records */
+    char jbuf[128];
+    size_t jlen = 0;
+    for (int i = 0; i < 3; i++) {
+        ASSERT_EQ_ERR(edge_cache_peek(jbuf, sizeof(jbuf), &jlen), ESP_OK, "peek v2");
+        ASSERT_EQ_ERR(edge_cache_ack(), ESP_OK, "ack v2");
+    }
+    ASSERT_EQ_U32(edge_cache_pending_count(), 0U, "v2 drained");
+
+    /* Still PENDING_VERIFY -> must NOT switch to v3 yet */
+    edge_telemetry_record_t r4 = {
+        .boot_id = 2U, .seq = 4U, .timestamp_ms = 4000U,
+        .temperature = 27.0f, .humidity = 51.0f, .light_lux = 450.0f,
+        .relay_state = false, .quality_mask = 0x01U,
+    };
+    ASSERT_EQ_ERR(edge_cache_push_record(&r4), ESP_OK, "push_record still PENDING_VERIFY");
+    ASSERT_TRUE(!edge_cache_is_v3_active(), "stays v2 during PENDING_VERIFY");
+    ASSERT_EQ_ERR(edge_cache_peek(jbuf, sizeof(jbuf), &jlen), ESP_OK, "peek v2 r4");
+    ASSERT_EQ_ERR(edge_cache_ack(), ESP_OK, "ack v2 r4");
+
+    /* Confirm OTA valid -> next push_record switches cleanly at sector boundary to v3 */
+    shim_set_ota_pending_verify(false);
+    edge_telemetry_record_t r5 = {
+        .boot_id = 2U, .seq = 5U, .timestamp_ms = 5000U,
+        .temperature = 28.0f, .humidity = 52.0f, .light_lux = 500.0f,
+        .relay_state = true, .quality_mask = 0x03U,
+    };
+    ASSERT_EQ_ERR(edge_cache_push_record(&r5), ESP_OK, "push_record after confirm valid");
+    ASSERT_TRUE(edge_cache_is_v3_active(), "switched to v3 after drain + confirm valid");
+
+    edge_telemetry_record_t out5;
+    size_t cnt = 0;
+    ASSERT_EQ_ERR(edge_cache_peek_batch(&out5, 1U, &cnt), ESP_OK, "peek_batch v3 r5");
+    ASSERT_EQ_U32((uint32_t)cnt, 1U, "got 1 v3 record");
+    ASSERT_EQ_U32(out5.seq, 5U, "r5 seq matches");
+    ASSERT_EQ_U32(out5.quality_mask, 0x03U, "r5 quality_mask matches");
+    ASSERT_EQ_U32(shim_nor_illegal_write_count(), 0U, "zero illegal NOR writes on v2->v3");
+}
+
 int main(void)
 {
     test_cache_basic_and_nor_bitclear();
@@ -358,11 +468,13 @@ int main(void)
     test_cache_two_phase_power_loss_all_offsets();
     test_syslog_v2_sector_boundary_wrap_and_reverse_read();
     test_async_syslog_queue_drop_and_flush();
+    test_cache_v3_compact_capacity_and_batch_fifo();
+    test_cache_v2_to_v3_upgrade_and_pending_verify_guard();
 
     if (s_failures != 0) {
         fprintf(stderr, "Host C suite failed with %d failure(s).\n", s_failures);
         return 1;
     }
-    printf("Host C suite: all 8 test groups PASSED.\n");
+    printf("Host C suite: all 10 test groups PASSED.\n");
     return 0;
 }

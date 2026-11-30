@@ -108,6 +108,19 @@ esp_err_t esp_task_wdt_add(TaskHandle_t task_handle);
 esp_err_t esp_task_wdt_reset(void);
 esp_err_t esp_task_wdt_delete(TaskHandle_t task_handle);
 
+/* ---- esp_ota_ops.h ---- */
+typedef enum {
+    ESP_OTA_IMG_NEW             = 0x0U,
+    ESP_OTA_IMG_PENDING_VERIFY  = 0x1U,
+    ESP_OTA_IMG_VALID           = 0x2U,
+    ESP_OTA_IMG_INVALID         = 0x3U,
+    ESP_OTA_IMG_ABORTED         = 0x4U,
+    ESP_OTA_IMG_UNDEFINED       = 0xFFFFFFFFU,
+} esp_ota_img_states_t;
+
+const esp_partition_t *esp_ota_get_running_partition(void);
+esp_err_t esp_ota_get_state_partition(const esp_partition_t *partition, esp_ota_img_states_t *ota_state);
+
 /* ---- NVS ---- */
 typedef uint32_t nvs_handle_t;
 typedef enum {
@@ -171,6 +184,7 @@ uint32_t shim_flash_erase_count(void);
 uint32_t shim_nvs_commit_count(void);
 uint8_t *shim_get_cache_mem(void);
 uint8_t *shim_get_syslog_mem(void);
+void     shim_set_ota_pending_verify(bool pending);
 
 #ifdef __cplusplus
 }
