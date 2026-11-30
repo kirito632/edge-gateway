@@ -28,6 +28,9 @@ static uint32_t s_erase_count        = 0;
 static uint32_t s_nvs_commits        = 0;
 static int64_t  s_time_us            = 1000000LL;
 static bool     s_ota_pending_verify = false;
+static uint8_t  s_uart_rx_buf[256];
+static size_t   s_uart_rx_len        = 0;
+static size_t   s_uart_rx_pos        = 0;
 
 static const esp_partition_t s_ota_running_part = {
     .type    = ESP_PARTITION_TYPE_APP,
@@ -534,10 +537,26 @@ esp_err_t uart_wait_tx_done(uart_port_t uart_num, TickType_t ticks_to_wait)
 int uart_read_bytes(uart_port_t uart_num, void *buf, uint32_t length, TickType_t ticks_to_wait)
 {
     (void)uart_num;
-    (void)buf;
-    (void)length;
     (void)ticks_to_wait;
-    return 0;
+    if (!buf || length == 0 || s_uart_rx_pos >= s_uart_rx_len) {
+        return 0;
+    }
+    size_t avail = s_uart_rx_len - s_uart_rx_pos;
+    size_t to_copy = (length < avail) ? (size_t)length : avail;
+    memcpy(buf, s_uart_rx_buf + s_uart_rx_pos, to_copy);
+    s_uart_rx_pos += to_copy;
+    return (int)to_copy;
+}
+
+void shim_uart_set_rx(const uint8_t *data, size_t len)
+{
+    s_uart_rx_pos = 0;
+    if (!data || len == 0) {
+        s_uart_rx_len = 0;
+        return;
+    }
+    s_uart_rx_len = (len <= sizeof(s_uart_rx_buf)) ? len : sizeof(s_uart_rx_buf);
+    memcpy(s_uart_rx_buf, data, s_uart_rx_len);
 }
 
 void shim_reset_all(void)
@@ -552,6 +571,8 @@ void shim_reset_all(void)
     s_nvs_commits        = 0;
     s_time_us            = 1000000LL;
     s_ota_pending_verify = false;
+    s_uart_rx_len        = 0;
+    s_uart_rx_pos        = 0;
 }
 
 void shim_set_time_ms(uint32_t ms)

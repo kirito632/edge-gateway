@@ -185,6 +185,7 @@ uint32_t shim_nvs_commit_count(void);
 uint8_t *shim_get_cache_mem(void);
 uint8_t *shim_get_syslog_mem(void);
 void     shim_set_ota_pending_verify(bool pending);
+void     shim_uart_set_rx(const uint8_t *data, size_t len);
 
 #ifdef __cplusplus
 }

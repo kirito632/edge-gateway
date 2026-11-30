@@ -33,7 +33,7 @@ last_updated: 2026-11-29
 | AGENTS 不变量 | 主要代码 / 配置 | 守护测试 / 验证方式 |
 |---|---|---|
 | #1 双核分工与看门狗 | `main/app_main.c`、`components/gateway_ui/` | `idf.py build` + Wokwi 仿真（`MANUAL`） |
-| #2 NOR Flash 环形缓存 v2 | `components/edge_storage/edge_storage.c`、`partitions.csv` | `tests/test_cache_ring_recovery.py` |
+| #2 NOR Flash 环形缓存 v2 | `components/edge_storage/edge_storage.c`、`partitions.csv` | `tests/test_c_host_suite.py` |
 | #3 存储分层与 NVS 磨损保护 | `components/edge_storage/edge_storage.c` | `idf.py build` + Wokwi/MQTT 持久化验证（`MANUAL`） |
 | #4 QoS1 PUBACK 与下行解耦 | `components/net_mqtt/net_mqtt.c`、`main/app_main.c` | `idf.py build` + Wokwi/MQTTX 联调（`MANUAL`） |
 | #5 双 OTA 防变砖回滚 | `components/edge_ota/edge_ota.c`、`partitions.csv`、`sdkconfig.defaults` | `idf.py build` + Wokwi/MQTT OTA 自检（`MANUAL`） |

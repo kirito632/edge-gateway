@@ -10,15 +10,36 @@ import json
 import unittest
 from collections import deque
 
-from test_cache_ring_recovery import (
-    CACHE_ENTRY_SIZE,
-    EdgeCacheModel,
-    MockNorFlashPartition,
-)
-
-# cache_entry_t header is 20 bytes -> payload is 108 bytes including NUL terminator
+# cache_entry_t is 128 bytes with a 20-byte header -> payload is 108 bytes including NUL terminator
+CACHE_ENTRY_SIZE = 128
 CACHE_PAYLOAD_CAPACITY = CACHE_ENTRY_SIZE - 20
 MAX_JSON_LEN = CACHE_PAYLOAD_CAPACITY - 1
+
+
+class _FifoCacheStub:
+    """Lightweight FIFO stub for dual-channel routing tests (real Flash cache is tested in C)."""
+
+    def __init__(self) -> None:
+        self._items: deque[str] = deque()
+        self.flash_writes = 0
+
+    @property
+    def pending_cnt(self) -> int:
+        return len(self._items)
+
+    def push(self, payload: str) -> None:
+        if len(payload.encode("utf-8")) > MAX_JSON_LEN:
+            raise ValueError("Payload exceeds cache_entry_t capacity")
+        self._items.append(payload)
+        self.flash_writes += 1
+
+    def peek(self) -> tuple[str, str | None]:
+        if not self._items:
+            return ("NOT_FOUND", None)
+        return ("OK", self._items[0])
+
+    def ack(self) -> None:
+        self._items.popleft()
 
 
 def format_telemetry_json(
@@ -42,7 +63,7 @@ def format_telemetry_json(
 class DualChannelRouterModel:
     """Models main/app_main.c dual-channel live (QoS0) + history (QoS1 + Flash FIFO)."""
 
-    def __init__(self, cache: EdgeCacheModel):
+    def __init__(self, cache: _FifoCacheStub):
         self.cache = cache
         self.live_published: list[dict] = []
         self.history_published: list[dict] = []
@@ -101,9 +122,8 @@ class TestDualChannelTelemetry(unittest.TestCase):
         self.assertEqual(parsed["seq"], 0xFFFFFFFF)
         self.assertEqual(parsed["relay"], 1)
 
-        # Verify actual binary push/peek roundtrip into NOR Flash ring cache
-        flash = MockNorFlashPartition(num_sectors=2)
-        cache = EdgeCacheModel(flash)
+        # Verify push/peek roundtrip within 128B slot limit
+        cache = _FifoCacheStub()
         cache.push(payload)
         status, peeked = cache.peek()
         self.assertEqual(status, "OK")
@@ -125,8 +145,7 @@ class TestDualChannelTelemetry(unittest.TestCase):
         self.assertEqual(parsed["q"], 3)
 
     def test_offline_backfill_preserves_strict_history_fifo_while_live_stays_realtime(self):
-        flash = MockNorFlashPartition(num_sectors=2)
-        cache = EdgeCacheModel(flash)
+        cache = _FifoCacheStub()
         router = DualChannelRouterModel(cache)
 
         # 1. Offline: 7 samples accumulate in Flash FIFO, nothing sent on live or history
@@ -153,16 +172,15 @@ class TestDualChannelTelemetry(unittest.TestCase):
         self.assertEqual(cache.pending_cnt, 0)
 
         # 4. Caught up & online: sample 10 publishes directly without touching Flash
-        erases_before = flash.erase_count
+        writes_before = cache.flash_writes
         router.on_sample(format_telemetry_json(10, 10, 26.0, 50.0, 300, 0, 10000), online=True)
         router.step_history_task(online=True, puback_ok=True)
         self.assertEqual([m["seq"] for m in router.history_published], list(range(1, 11)))
         self.assertEqual(cache.pending_cnt, 0)
-        self.assertEqual(flash.erase_count, erases_before)
+        self.assertEqual(cache.flash_writes, writes_before)
 
     def test_puback_failure_keeps_record_in_flash_for_at_least_once(self):
-        flash = MockNorFlashPartition(num_sectors=2)
-        cache = EdgeCacheModel(flash)
+        cache = _FifoCacheStub()
         router = DualChannelRouterModel(cache)
 
         # Direct publish fails PUBACK -> falls back to Flash

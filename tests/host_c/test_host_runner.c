@@ -195,6 +195,12 @@ static void test_modbus_crc16_vectors(void)
     ASSERT_EQ_U32(crc1, 0x0BC4U, "standard Modbus 0x03 CRC16");
     ASSERT_EQ_U32(crc1, ref_modbus_crc16_bitwise(req1, sizeof(req1)), "matches bitwise ref");
 
+    /* Standard Modbus RTU Read Holding Registers request: addr=1, func=3, reg=1, cnt=2 */
+    const uint8_t req_known[] = {0x01, 0x03, 0x00, 0x01, 0x00, 0x02};
+    uint16_t crc_known = modbus_crc16(req_known, sizeof(req_known));
+    ASSERT_EQ_U32(crc_known & 0xFFU, 0x95U, "known vector CRC lo");
+    ASSERT_EQ_U32((crc_known >> 8) & 0xFFU, 0xCBU, "known vector CRC hi");
+
     /* Standard Modbus RTU Write Single Register: addr=1, func=6, reg=1, val=1 */
     const uint8_t req2[] = {0x01, 0x06, 0x00, 0x01, 0x00, 0x01};
     uint16_t crc2 = modbus_crc16(req2, sizeof(req2));
@@ -458,6 +464,80 @@ static void test_cache_v2_to_v3_upgrade_and_pending_verify_guard(void)
     ASSERT_EQ_U32(shim_nor_illegal_write_count(), 0U, "zero illegal NOR writes on v2->v3");
 }
 
+static void test_cache_partial_ack_then_wraparound_power_loss(void)
+{
+    shim_reset_all();
+    ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "init partial ack wrap");
+
+    const uint32_t total_slots = SHIM_CACHE_SIZE / 128U; /* 8192 */
+    const uint32_t per_sector  = SHIM_SECTOR_SIZE / 128U; /* 32 */
+    char payload[64];
+
+    for (uint32_t i = 1; i <= 50U; i++) {
+        int n = snprintf(payload, sizeof(payload), "{\"seq\":%lu}", (unsigned long)i);
+        ASSERT_EQ_ERR(edge_cache_push(payload, (size_t)n), ESP_OK, "push 1..50");
+    }
+    for (uint32_t i = 0; i < 40U; i++) {
+        size_t len = 0;
+        ASSERT_EQ_ERR(edge_cache_peek(payload, sizeof(payload), &len), ESP_OK, "peek 1..40");
+        ASSERT_EQ_ERR(edge_cache_ack(), ESP_OK, "ack 1..40");
+    }
+
+    /* Push up to total_slots + 12 (wraps past slot 0, erases sector 0, writes 8193..8204) */
+    const uint32_t final_seq = total_slots + 12U;
+    for (uint32_t i = 51U; i <= final_seq; i++) {
+        int n = snprintf(payload, sizeof(payload), "{\"seq\":%lu}", (unsigned long)i);
+        ASSERT_EQ_ERR(edge_cache_push(payload, (size_t)n), ESP_OK, "push wrap after partial ack");
+    }
+
+    /* Cold boot: sector 0 (32 slots) overwritten, sector 1 slots 33..40 remain SENT; oldest unread = 41 */
+    ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "cold boot after partial ack + wrap");
+    ASSERT_EQ_U32(edge_cache_pending_count(), final_seq - per_sector - 8U, "pending after partial ack + wrap");
+
+    size_t len = 0;
+    ASSERT_EQ_ERR(edge_cache_peek(payload, sizeof(payload), &len), ESP_OK, "peek oldest unread");
+    ASSERT_TRUE(strcmp(payload, "{\"seq\":41}") == 0, "oldest unread is seq 41");
+    ASSERT_EQ_U32(shim_nor_illegal_write_count(), 0U, "zero illegal NOR writes");
+}
+
+static void test_modbus_read_registers_frames(void)
+{
+    shim_reset_all();
+    ASSERT_EQ_ERR(modbus_rtu_init(1, 17, 18, 9600), ESP_OK, "modbus_rtu_init");
+
+    /* 1. Valid 2-register response: addr=1, func=3, bytes=4, regs=[250, 560] */
+    uint8_t valid_rx[9] = {0x01, 0x03, 0x04, 0x00, 0xFA, 0x02, 0x30, 0x00, 0x00};
+    uint16_t crc = modbus_crc16(valid_rx, 7);
+    valid_rx[7] = (uint8_t)(crc & 0xFFU);
+    valid_rx[8] = (uint8_t)((crc >> 8) & 0xFFU);
+    shim_uart_set_rx(valid_rx, sizeof(valid_rx));
+
+    uint16_t regs[2] = {0};
+    ASSERT_EQ_ERR(modbus_read_registers(0x01, 0x03, 0x0001, 2, regs), ESP_OK, "valid read response");
+    ASSERT_EQ_U32(regs[0], 250U, "reg 0 == 250");
+    ASSERT_EQ_U32(regs[1], 560U, "reg 1 == 560");
+
+    /* 2. 5-byte exception frame with valid CRC -> ESP_ERR_INVALID_RESPONSE */
+    uint8_t exc_rx[5] = {0x01, 0x83, 0x02, 0x00, 0x00};
+    crc = modbus_crc16(exc_rx, 3);
+    exc_rx[3] = (uint8_t)(crc & 0xFFU);
+    exc_rx[4] = (uint8_t)((crc >> 8) & 0xFFU);
+    shim_uart_set_rx(exc_rx, sizeof(exc_rx));
+    ASSERT_EQ_ERR(modbus_read_registers(0x01, 0x03, 0x0001, 2, regs),
+                  ESP_ERR_INVALID_RESPONSE, "5-byte exception frame");
+
+    /* 3. Exception frame with bad CRC -> ESP_ERR_INVALID_CRC */
+    uint8_t bad_exc_rx[5] = {0x01, 0x83, 0x02, 0x00, 0x00};
+    shim_uart_set_rx(bad_exc_rx, sizeof(bad_exc_rx));
+    ASSERT_EQ_ERR(modbus_read_registers(0x01, 0x03, 0x0001, 2, regs),
+                  ESP_ERR_INVALID_CRC, "exception frame bad CRC");
+
+    /* 4. Empty RX -> ESP_ERR_TIMEOUT */
+    shim_uart_set_rx(NULL, 0);
+    ASSERT_EQ_ERR(modbus_read_registers(0x01, 0x03, 0x0001, 2, regs),
+                  ESP_ERR_TIMEOUT, "empty RX timeout");
+}
+
 int main(void)
 {
     test_cache_basic_and_nor_bitclear();
@@ -470,11 +550,13 @@ int main(void)
     test_async_syslog_queue_drop_and_flush();
     test_cache_v3_compact_capacity_and_batch_fifo();
     test_cache_v2_to_v3_upgrade_and_pending_verify_guard();
+    test_cache_partial_ack_then_wraparound_power_loss();
+    test_modbus_read_registers_frames();
 
     if (s_failures != 0) {
         fprintf(stderr, "Host C suite failed with %d failure(s).\n", s_failures);
         return 1;
     }
-    printf("Host C suite: all 10 test groups PASSED.\n");
+    printf("Host C suite: all 12 test groups PASSED.\n");
     return 0;
 }

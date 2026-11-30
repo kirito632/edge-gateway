@@ -12,7 +12,7 @@
 | `app_main` (双通道遥测、批量补传与 OTA 自检) | `main/app_main.c` | `tests/test_dual_channel_payload.py` + `idf.py build` + Wokwi/MQTT 手工验收 | m4-compact-cache / 2026-11-30 |
 | `modbus_rtu` (RS485 半双工互斥、异常帧与在线质量掩码) | `components/modbus_rtu/modbus_rtu.c` | `tests/test_modbus_protocol.py` + `tests/test_c_host_suite.py` + `idf.py build` | m4-compact-cache / 2026-11-30 |
 | `edge_config` (NVS 参数与 `boot_id` 持久化) | `components/edge_storage/edge_storage.c` | `tests/test_c_host_suite.py` + `idf.py build` | m3-async-syslog / 2026-11-30 |
-| `edge_cache` (NOR Flash 紧凑缓存 v3 与 v2 兼容) | `components/edge_storage/edge_storage.c` | `tests/test_cache_ring_recovery.py` + `tests/test_c_host_suite.py` | m4-compact-cache / 2026-11-30 |
+| `edge_cache` (NOR Flash 紧凑缓存 v3 与 v2 兼容) | `components/edge_storage/edge_storage.c` | `tests/test_c_host_suite.py` | m4-compact-cache / 2026-11-30 |
 | `edge_syslog` (NOR Flash 异步环形日志 v2) | `components/edge_storage/edge_storage.c` | `tests/test_c_host_suite.py` + `idf.py build` | m3-async-syslog / 2026-11-30 |
 | `edge_ota` (双分区 OTA 与防变砖回滚) | `components/edge_ota/edge_ota.c` | 无自动化（`idf.py build` + Wokwi/MQTT 手工验收） | dual-ota-rollback / 2026-11-25 |
 
