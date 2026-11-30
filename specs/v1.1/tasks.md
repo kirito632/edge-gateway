@@ -136,8 +136,8 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: Wokwi + MQTTX 断网积压后恢复联网，核对历史主题 `(boot, seq)` 连续无丢且吞吐较停等基线显著提升
 
-- [ ] 5. 远程控制面鉴权、TLS 配置分层与端到端 OTA 安全闭环 (`M5`: `G5`)
-  - [ ] 5.1 接入 SNTP 时间同步并实现下行指令 HMAC-SHA256 防重放鉴权 ([design.md §2.5, §3](design.md))
+- [x] 5. 远程控制面鉴权、TLS 配置分层与端到端 OTA 安全闭环 (`M5`: `G5`)
+  - [x] 5.1 接入 SNTP 时间同步并实现下行指令 HMAC-SHA256 防重放鉴权 ([design.md §2.5, §3](design.md))
     - Meta: `Track: R | Redlines: #1, #3, #4, #5, #6 | Verify: full | Depends on: 2.3`
     - Files: `components/net_mqtt/include/net_mqtt.h`, `components/net_mqtt/net_mqtt.c`, `main/Kconfig.projbuild`, `main/app_main.c`, `tests/test_cmd_auth.py` (sync: `ai-workflow/STATES.md`, `ai-workflow/MEMORY.md`)
     - Spec:
@@ -147,7 +147,7 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: 在 5.3 Checkpoint 用 MQTTX 验证合法签名放行、篡改参数拒绝与重放指令拦截
 
-  - [ ] 5.2 补齐 MQTTS 支持、OTA 端到端业务自检、防降级校验与生产安全叠加配置 ([design.md §2.5, §3, §4](design.md))
+  - [x] 5.2 补齐 MQTTS 支持、OTA 端到端业务自检、防降级校验与生产安全叠加配置 ([design.md §2.5, §3, §4](design.md))
     - Meta: `Track: R | Redlines: #3, #4, #5, #6 | Verify: full | Depends on: 5.1`
     - Files: `components/net_mqtt/net_mqtt.c`, `components/edge_ota/edge_ota.c`, `main/app_main.c`, `sdkconfig.defaults.prod`, `.github/workflows/ci.yml` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -158,7 +158,7 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + 默认配置与 `sdkconfig.defaults.prod` 叠加配置 `idf.py build` 均零新增警告
     - Hardware/Sim Gate: 在 5.3 Checkpoint 演练 MQTTS 连接、`PENDING_VERIFY` 期间二次 OTA 拦截及端到端自检确认/超时回滚
 
-  - [ ] 5.3 Checkpoint — M5 控制面安全与双配置 OTA 演练收口
+  - [x] 5.3 Checkpoint — M5 控制面安全与双配置 OTA 演练收口
     - Meta: `Track: N | Redlines: none | Verify: full | Depends on: 5.1, 5.2`
     - Files: none
     - Spec:

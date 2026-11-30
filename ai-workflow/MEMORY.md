@@ -5,7 +5,7 @@
 
 ```yaml
 status: initialized
-last_updated: 2026-11-29
+last_updated: 2026-11-30
 ```
 
 ## 一、Day 0 定标
@@ -25,7 +25,8 @@ last_updated: 2026-11-29
   - `components/edge_ota/`：双分区 HTTP/HTTPS OTA 异步升级与 Bootloader `PENDING_VERIFY` 防变砖回滚
   - `components/net_mqtt/`：Wi-Fi STA 自动重连（默认 `Wokwi-GUEST`）与 `esp-mqtt`（`broker.emqx.io`）
   - `components/gateway_ui/`：LVGL + `esp_lcd_ili9341` 主界面/日志页与 10s 空闲息屏
-- 敏感文件（全规范唯一清单）：`.env*`、`*.key`、`*.pem`、`secrets*`、真实生产 Wi-Fi/MQTT 凭据
+- 敏感文件（全规范唯一清单）：`.env*`、`*.key`、`*.pem`、`secrets*`、真实生产 Wi-Fi/MQTT 凭据与 NVS `"gw_sec"/"cmd_hmac_key"` 生产密钥
+- 生产配置分层：`sdkconfig.defaults` 保持 Wokwi 开箱可用；生产安全叠加层为 `sdkconfig.defaults.prod`（MQTTS、HTTPS-only OTA、强制指令验签、应用镜像签名校验，签名私钥不入库）
 - 进度与规范守护：里程碑进度主记录见 `specs/README.md` 指向的活跃 `specs/<ver>/tasks.md`；规范防漂移由 `tests/test_ai_workflow_sync.py` 守护
 
 ## 二、不变量 → 代码落点（内容以 AGENTS.md 为准，此处只做索引）

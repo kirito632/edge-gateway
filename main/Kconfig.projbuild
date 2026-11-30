@@ -183,4 +183,39 @@ menu "Edge Gateway Configuration"
 
     endmenu
 
+    menu "Security & SNTP Time Sync Configuration"
+
+        config GATEWAY_SNTP_ENABLE
+            bool "Enable Non-Blocking SNTP Time Sync"
+            default y
+            help
+                Start non-blocking SNTP synchronization after Wi-Fi obtains an IPv4 address.
+                Used for wall-clock timestamping and downlink command time-window validation.
+
+        config GATEWAY_SNTP_SERVER
+            string "SNTP Server Hostname"
+            default "pool.ntp.org"
+            depends on GATEWAY_SNTP_ENABLE
+            help
+                Primary NTP server hostname for SNTP synchronization.
+
+        config GATEWAY_CMD_AUTH_REQUIRED
+            bool "Require HMAC-SHA256 Auth on Downlink Commands"
+            default n
+            help
+                When disabled (dev/Wokwi mode), unsigned commands are accepted for ease of
+                debugging while signed commands are still verified. When enabled (production),
+                every downlink command MUST carry valid ts, nonce, and HMAC-SHA256 sig
+                verified against the key provisioned in NVS namespace "gw_sec" ("cmd_hmac_key").
+
+        config GATEWAY_CMD_AUTH_WINDOW_S
+            int "Downlink Command Time Window (seconds)"
+            default 300
+            range 30 3600
+            help
+                Maximum allowed skew between gateway clock (SNTP epoch when synced, or
+                monotonic uptime seconds when unsynced) and downlink command ts field.
+
+    endmenu
+
 endmenu

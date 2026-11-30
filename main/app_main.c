@@ -17,6 +17,7 @@
 #include "edge_ota.h"
 #include "net_mqtt.h"
 #include "gateway_ui.h"
+#include "cmd_auth.h"
 
 static const char *TAG = "app_main";
 
@@ -77,7 +78,7 @@ static void on_mqtt_cmd(const char *topic, const char *payload, size_t len)
     memcpy(msg.payload, payload, len);
     msg.payload[len] = '\0';
     if (xQueueSend(s_cmd_queue, &msg, 0) != pdTRUE) {
-        ESP_LOGW(TAG, "Command queue full, dropping cmd: %s", msg.payload);
+        ESP_LOGW(TAG, "Command queue full, dropping cmd (%u bytes)", (unsigned)len);
         edge_syslog_write(GW_LOG_WARN, "CMD queue full");
     }
 }
@@ -133,7 +134,8 @@ static void check_ota_self_test(void)
         return;
     }
 
-    if (s_sensor_task_alive && s_mqtt_task_alive && s_live_task_alive && net_mqtt_is_wifi_connected()) {
+    if (s_sensor_task_alive && s_mqtt_task_alive && s_live_task_alive &&
+        net_mqtt_is_wifi_connected() && net_mqtt_is_connected() && net_mqtt_has_broker_ack()) {
         if (edge_ota_confirm_valid() == ESP_OK) {
             s_ota_self_test_done = true;
         }
@@ -143,12 +145,14 @@ static void check_ota_self_test(void)
     int64_t elapsed_us = esp_timer_get_time() - s_boot_time_us;
     int64_t timeout_us = (int64_t)CONFIG_GATEWAY_OTA_SELF_TEST_TIMEOUT_S * 1000000LL;
     if (elapsed_us >= timeout_us) {
-        ESP_LOGE(TAG, "OTA self-test timed out (%ds): sensor=%d mqtt_task=%d live_task=%d wifi=%d",
+        ESP_LOGE(TAG, "OTA self-test timed out (%ds): sensor=%d mqtt_task=%d live_task=%d wifi=%d mqtt=%d broker_ack=%d",
                  CONFIG_GATEWAY_OTA_SELF_TEST_TIMEOUT_S,
                  s_sensor_task_alive ? 1 : 0,
                  s_mqtt_task_alive ? 1 : 0,
                  s_live_task_alive ? 1 : 0,
-                 net_mqtt_is_wifi_connected() ? 1 : 0);
+                 net_mqtt_is_wifi_connected() ? 1 : 0,
+                 net_mqtt_is_connected() ? 1 : 0,
+                 net_mqtt_has_broker_ack() ? 1 : 0);
         esp_err_t rerr = edge_ota_rollback_and_reboot("self-test timeout");
         if (rerr != ESP_OK) {
             /* Prevent tight log loop if no valid rollback partition exists */
@@ -159,7 +163,8 @@ static void check_ota_self_test(void)
 
 static void handle_single_command(const char *payload)
 {
-    ESP_LOGI(TAG, "[Core %d] Received CMD: %s", xPortGetCoreID(), payload);
+    ESP_LOGI(TAG, "[Core %d] Received CMD (%u bytes)",
+             xPortGetCoreID(), (unsigned)strlen(payload));
 
     cJSON *root = cJSON_Parse(payload);
     cJSON *ack  = cJSON_CreateObject();
@@ -188,6 +193,16 @@ static void handle_single_command(const char *payload)
         cJSON_AddStringToObject(ack, "err", "invalid_json");
         edge_syslog_write(GW_LOG_WARN, "CMD err: invalid_json");
     } else {
+        bool time_synced = net_mqtt_is_time_synced();
+        int64_t now_sec  = time_synced ? net_mqtt_get_epoch_sec()
+                                       : (esp_timer_get_time() / 1000000LL);
+        const char *auth_err = NULL;
+        if (!cmd_auth_verify(root, time_synced, now_sec, &auth_err)) {
+            const char *code = auth_err ? auth_err : "auth_invalid_sig";
+            cJSON_AddBoolToObject(ack, "ok", false);
+            cJSON_AddStringToObject(ack, "err", code);
+            edge_syslog_writef(GW_LOG_WARN, "CMD auth fail: %s", code);
+        } else {
         cJSON *cmd_item = cJSON_GetObjectItemCaseSensitive(root, "cmd");
         if (!cJSON_IsString(cmd_item) || !cmd_item->valuestring) {
             cJSON_AddBoolToObject(ack, "ok", false);
@@ -287,6 +302,9 @@ static void handle_single_command(const char *payload)
                 cJSON_AddNumberToObject(ack, "cache_drained", (double)edge_cache_total_drained());
                 cJSON_AddNumberToObject(ack, "free_heap", (double)esp_get_free_heap_size());
                 cJSON_AddNumberToObject(ack, "uptime_s", (double)(esp_timer_get_time() / 1000000ULL));
+                cJSON_AddBoolToObject(ack, "time_synced", net_mqtt_is_time_synced());
+                cJSON_AddNumberToObject(ack, "epoch_s", (double)net_mqtt_get_epoch_sec());
+                cJSON_AddBoolToObject(ack, "cmd_auth_required", CMD_AUTH_REQUIRED_FLAG ? true : false);
                 edge_syslog_write(GW_LOG_INFO, "CMD: get_status");
             } else if (strcmp(cmd, "ota") == 0) {
                 cJSON *url_item   = cJSON_GetObjectItemCaseSensitive(root, "url");
@@ -314,6 +332,10 @@ static void handle_single_command(const char *payload)
                         cJSON_AddBoolToObject(ack, "ok", false);
                         cJSON_AddStringToObject(ack, "err", "invalid_url");
                         edge_syslog_write(GW_LOG_WARN, "CMD err: ota invalid_url");
+                    } else if (oerr == ESP_ERR_NOT_ALLOWED) {
+                        cJSON_AddBoolToObject(ack, "ok", false);
+                        cJSON_AddStringToObject(ack, "err", "pending_verify");
+                        edge_syslog_write(GW_LOG_WARN, "CMD err: ota pending_verify");
                     } else if (oerr == ESP_ERR_INVALID_STATE) {
                         cJSON_AddBoolToObject(ack, "ok", false);
                         cJSON_AddStringToObject(ack, "err", "ota_busy");
@@ -346,6 +368,7 @@ static void handle_single_command(const char *payload)
                 cJSON_AddStringToObject(ack, "err", "unknown_cmd");
                 edge_syslog_writef(GW_LOG_WARN, "CMD err: unknown '%s'", cmd);
             }
+        }
         }
     }
 
@@ -691,6 +714,7 @@ void app_main(void)
     ESP_LOGI(TAG, "==============================================");
 
     ESP_ERROR_CHECK(edge_storage_init());
+    (void)cmd_auth_init();
 
     edge_ota_info_t ota_info;
     edge_ota_get_info(&ota_info);

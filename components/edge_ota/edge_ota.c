@@ -46,6 +46,59 @@ static const char *ota_img_state_to_str(esp_ota_img_states_t st)
     }
 }
 
+static bool parse_semver_triplet(const char *ver, int out[3])
+{
+    if (!ver) {
+        return false;
+    }
+    if (*ver == 'v' || *ver == 'V') {
+        ver++;
+    }
+    if (*ver < '0' || *ver > '9') {
+        return false;
+    }
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 0;
+    char *end = NULL;
+    long v0 = strtol(ver, &end, 10);
+    if (end == ver || v0 < 0) {
+        return false;
+    }
+    out[0] = (int)v0;
+    if (*end == '.') {
+        const char *p1 = end + 1;
+        long v1 = strtol(p1, &end, 10);
+        if (end == p1 || v1 < 0) {
+            return false;
+        }
+        out[1] = (int)v1;
+        if (*end == '.') {
+            const char *p2 = end + 1;
+            long v2 = strtol(p2, &end, 10);
+            if (end == p2 || v2 < 0) {
+                return false;
+            }
+            out[2] = (int)v2;
+        }
+    }
+    return true;
+}
+
+static int compare_fw_versions(const char *new_ver, const char *cur_ver)
+{
+    int nv[3], cv[3];
+    if (parse_semver_triplet(new_ver, nv) && parse_semver_triplet(cur_ver, cv)) {
+        for (int i = 0; i < 3; i++) {
+            if (nv[i] != cv[i]) {
+                return (nv[i] > cv[i]) ? 1 : -1;
+            }
+        }
+        return 0;
+    }
+    return strcmp(new_ver ? new_ver : "", cur_ver ? cur_ver : "");
+}
+
 static bool is_valid_ota_url(const char *url)
 {
     if (!url) {
@@ -193,13 +246,26 @@ static void ota_worker_task(void *arg)
     snprintf(new_ver, sizeof(new_ver), "%s", new_app_desc.version);
 
     const esp_app_desc_t *cur_app_desc = esp_app_get_description();
-    if (!params->force && cur_app_desc &&
-        strncmp(new_app_desc.version, cur_app_desc->version, sizeof(new_app_desc.version)) == 0) {
-        ESP_LOGW(TAG, "Remote version '%s' matches running version; skipping (set force=true to override)",
-                 new_app_desc.version);
-        err = ESP_ERR_INVALID_VERSION;
-        err_msg = "same_version";
-        goto abort_ota;
+    if (cur_app_desc) {
+        int ver_cmp = compare_fw_versions(new_app_desc.version, cur_app_desc->version);
+        if (!params->force && ver_cmp == 0) {
+            ESP_LOGW(TAG, "Remote version '%s' matches running version; skipping (set force=true to override)",
+                     new_app_desc.version);
+            err = ESP_ERR_INVALID_VERSION;
+            err_msg = "same_version";
+            goto abort_ota;
+        }
+        if (!params->force && ver_cmp < 0) {
+            ESP_LOGW(TAG, "Remote version '%s' is older than running '%s'; downgrade rejected (set force=true to override)",
+                     new_app_desc.version, cur_app_desc->version);
+            err = ESP_ERR_INVALID_VERSION;
+            err_msg = "downgrade_rejected";
+            goto abort_ota;
+        }
+        if (params->force && ver_cmp < 0) {
+            ESP_LOGW(TAG, "Force downgrade authorized: v%s -> v%s",
+                     cur_app_desc->version, new_app_desc.version);
+        }
     }
 
     ESP_LOGI(TAG, "Downloading firmware v%s (current v%s)...",
@@ -285,6 +351,11 @@ esp_err_t edge_ota_start_async(const char *url, bool force, uint32_t http_timeou
 {
     if (!is_valid_ota_url(url)) {
         return ESP_ERR_INVALID_ARG;
+    }
+
+    if (edge_ota_is_pending_verify()) {
+        ESP_LOGW(TAG, "OTA rejected: running partition is still PENDING_VERIFY");
+        return ESP_ERR_NOT_ALLOWED;
     }
 
     const esp_partition_t *update_part = esp_ota_get_next_update_partition(NULL);

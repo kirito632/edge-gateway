@@ -65,6 +65,7 @@ esp_err_t edge_ota_rollback_and_reboot(const char *reason);
  * @param target_label      Optional output buffer receiving the target OTA partition label (e.g. "ota_1").
  * @param target_label_len  Size of target_label buffer.
  * @return ESP_OK if OTA task started, ESP_ERR_INVALID_ARG on bad URL,
+ *         ESP_ERR_NOT_ALLOWED if running image is still PENDING_VERIFY,
  *         ESP_ERR_INVALID_STATE if an OTA is already running, or ESP_FAIL on task creation error.
  */
 esp_err_t edge_ota_start_async(const char *url, bool force, uint32_t http_timeout_ms,

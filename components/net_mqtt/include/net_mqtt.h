@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -23,6 +24,22 @@ bool net_mqtt_is_wifi_connected(void);
  * @brief Return true if both Wi-Fi and MQTT broker connection are active (and not in simulated offline).
  */
 bool net_mqtt_is_connected(void);
+
+/**
+ * @brief Return true if at least one MQTT protocol ACK (SUBACK or PUBACK) has been received
+ *        during the current connection (used by end-to-end OTA self-test).
+ */
+bool net_mqtt_has_broker_ack(void);
+
+/**
+ * @brief Return true if system wall-clock time has been synchronized via SNTP.
+ */
+bool net_mqtt_is_time_synced(void);
+
+/**
+ * @brief Return current Unix epoch time in seconds if SNTP is synced, or 0 if not synced.
+ */
+int64_t net_mqtt_get_epoch_sec(void);
 
 /**
  * @brief Toggle simulated network disconnect (for testing Flash ring-buffer cache & backfill).
