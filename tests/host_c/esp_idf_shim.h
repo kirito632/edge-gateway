@@ -76,17 +76,37 @@ uint32_t esp_random(void);
 /* ---- FreeRTOS ---- */
 typedef uint32_t TickType_t;
 typedef int32_t  BaseType_t;
+typedef uint32_t UBaseType_t;
 typedef void    *SemaphoreHandle_t;
+typedef void    *QueueHandle_t;
+typedef void    *TaskHandle_t;
+typedef void   (*TaskFunction_t)(void *);
 
 #define portMAX_DELAY    ((TickType_t)0xFFFFFFFFUL)
 #define pdTRUE           1
 #define pdFALSE          0
+#define pdPASS           1
 #define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
 
 SemaphoreHandle_t xSemaphoreCreateMutex(void);
+SemaphoreHandle_t xSemaphoreCreateBinary(void);
 BaseType_t        xSemaphoreTake(SemaphoreHandle_t sem, TickType_t ticks);
 BaseType_t        xSemaphoreGive(SemaphoreHandle_t sem);
+QueueHandle_t     xQueueCreate(UBaseType_t uxQueueLength, UBaseType_t uxItemSize);
+BaseType_t        xQueueSend(QueueHandle_t xQueue, const void *pvItemToQueue, TickType_t xTicksToWait);
+BaseType_t        xQueueReceive(QueueHandle_t xQueue, void *pvBuffer, TickType_t xTicksToWait);
+UBaseType_t       uxQueueMessagesWaiting(QueueHandle_t xQueue);
+BaseType_t        xTaskCreatePinnedToCore(TaskFunction_t pxTaskCode, const char *pcName,
+                                          uint32_t usStackDepth, void *pvParameters,
+                                          UBaseType_t uxPriority, TaskHandle_t *pxCreatedTask,
+                                          BaseType_t xCoreID);
 void              vTaskDelay(TickType_t ticks);
+void              vTaskDelete(TaskHandle_t xTaskToDelete);
+
+/* ---- esp_task_wdt.h ---- */
+esp_err_t esp_task_wdt_add(TaskHandle_t task_handle);
+esp_err_t esp_task_wdt_reset(void);
+esp_err_t esp_task_wdt_delete(TaskHandle_t task_handle);
 
 /* ---- NVS ---- */
 typedef uint32_t nvs_handle_t;

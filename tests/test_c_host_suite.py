@@ -24,7 +24,9 @@ SHIM_FORWARD_HEADERS = (
     "sdkconfig.h",
     "freertos/FreeRTOS.h",
     "freertos/semphr.h",
+    "freertos/queue.h",
     "freertos/task.h",
+    "esp_task_wdt.h",
     "driver/uart.h",
 )
 

@@ -11,9 +11,9 @@
 | `net_mqtt` (QoS0 实时直发、QoS1 PUBACK & 下行订阅) | `components/net_mqtt/net_mqtt.c` | 无自动化（`idf.py build` + Wokwi/MQTTX 手工验收） | m2-bus-concurrency / 2026-11-29 |
 | `app_main` (双通道遥测、下行指令与 OTA 自检) | `main/app_main.c` | `tests/test_dual_channel_payload.py` + `idf.py build` + Wokwi/MQTT 手工验收 | m2-bus-concurrency / 2026-11-29 |
 | `modbus_rtu` (RS485 半双工互斥与异常帧解析) | `components/modbus_rtu/modbus_rtu.c` | `tests/test_modbus_protocol.py` + `tests/test_c_host_suite.py` + `idf.py build` | m2-bus-concurrency / 2026-11-29 |
-| `edge_config` (NVS 参数与 `boot_id` 持久化) | `components/edge_storage/edge_storage.c` | 无自动化（`idf.py build` + Wokwi/MQTTX 手工验收） | dual-channel-telemetry / 2026-11-29 |
+| `edge_config` (NVS 参数与 `boot_id` 持久化) | `components/edge_storage/edge_storage.c` | `tests/test_c_host_suite.py` + `idf.py build` | m3-async-syslog / 2026-11-30 |
 | `edge_cache` (NOR Flash 环形缓存 v2 两阶段提交) | `components/edge_storage/edge_storage.c` | `tests/test_cache_ring_recovery.py` + `tests/test_c_host_suite.py` | m3-atomic-storage / 2026-11-29 |
-| `edge_syslog` (NOR Flash 环形日志 v2) | `components/edge_storage/edge_storage.c` | `tests/test_c_host_suite.py` + `idf.py build` | m3-atomic-storage / 2026-11-29 |
+| `edge_syslog` (NOR Flash 异步环形日志 v2) | `components/edge_storage/edge_storage.c` | `tests/test_c_host_suite.py` + `idf.py build` | m3-async-syslog / 2026-11-30 |
 | `edge_ota` (双分区 OTA 与防变砖回滚) | `components/edge_ota/edge_ota.c` | 无自动化（`idf.py build` + Wokwi/MQTT 手工验收） | dual-ota-rollback / 2026-11-25 |
 
 ## 登记块
@@ -35,7 +35,7 @@
 - 错误码: JSON 回执 `err` 字段：`invalid_json`、`missing_cmd`、`interval_out_of_range`、`invalid_relay_state`、`unknown_cmd`、`nvs_save_failed`、`missing_url`、`invalid_url`、`ota_busy`、`ota_start_failed`、`no_rollback_partition` 或 Modbus/OTA `esp_err_to_name()`
 
 ### 模块: `edge_config` (NVS 参数与 `boot_id` 持久化)
-- Owner: `components/edge_storage/edge_storage.c`（配置命名空间 `"gw_cfg"` 受 `s_flash_mutex` 保护；启动计数命名空间 `"gw_sys"` 存 `boot_id`）
+- Owner: `components/edge_storage/edge_storage.c`（配置命名空间 `"gw_cfg"` 受独立 `s_cfg_mutex` 保护，与 `s_flash_mutex` 解耦；启动计数命名空间 `"gw_sys"` 存 `boot_id`）
 - States: `DEFAULTS`(首次启动/已执行 `factory_reset`) `PERSISTED`(已写入 NVS 并 `nvs_commit`)
 - 并发/防重/取消/幂等: `edge_storage_init()` 幂等初始化 NVS 并将 `"gw_sys"/"boot_id"` 单调加 1；`edge_config_save()` 仅在值发生变化时写入并提交，降低 Flash 磨损。
 - 恢复: `ESP_ERR_NVS_NO_FREE_PAGES`/`ESP_ERR_NVS_NEW_VERSION_FOUND` 自动擦除重建；`ESP_ERR_NVS_NOT_FOUND` 或非法范围自动回退默认值（`1000ms`、`relay=0`）；`factory_reset` 仅擦除 `"gw_cfg"`，不重置 `"gw_sys"` 的 `boot_id`。
@@ -50,13 +50,13 @@
 - 跃迁: `EMPTY` + `push` -> `ACTIVE`；`ACTIVE` + 写满 -> `FULL`；`FULL` + `push` -> 擦除最老扇区并推进 `read_off`；`peek` 遇 `SENT` 自动跳过
 - 错误码: `ESP_ERR_NOT_FOUND`(队空)、`ESP_ERR_INVALID_CRC`(载荷 CRC 损坏并持久化作废)、`ESP_ERR_INVALID_STATE`(记录头非法并跳过/作废)、`ESP_ERR_INVALID_SIZE`(调用方缓冲不足)、`ESP_ERR_INVALID_ARG`(空指针/超长)
 
-### 模块: `edge_syslog` (NOR Flash 环形日志 v2)
-- Owner: `components/edge_storage/edge_storage.c`（自定义 `syslog` 分区，`64B` 定长槽位，`SYSLOG_MAGIC_V2=0xA55B` + 单调 `seq_id` + 截断 `boot_id_lo`）
+### 模块: `edge_syslog` (NOR Flash 异步环形日志 v2)
+- Owner: `components/edge_storage/edge_storage.c`（自定义 `syslog` 分区，`64B` 定长槽位，`SYSLOG_MAGIC_V2=0xA55B` + 单调 `seq_id` + 截断 `boot_id_lo`；有界队列 `s_log_queue` 深度 `32` + Core 0 低优先级 `syslog_wr` 后台任务 + `s_flash_mutex`）
 - States: `EMPTY`(`cnt==0`) `ACTIVE`(`!wrapped`) `WRAPPED`(`s_log_wrapped==true`)
-- 并发/防重/取消/幂等: 全接口受 `s_flash_mutex` 保护；旧版无序号 `0xA55A` 条目在冷启动时安全忽略并在后续擦写自然回收。
+- 并发/防重/取消/幂等: `edge_syslog_write()` 非阻塞入队（调用时刻捕获 `timestamp_ms`，队满返回 `ESP_ERR_NO_MEM` 并累加 `edge_syslog_drop_count()`）；`syslog_wr` 每批最多写 8 条后释放 `s_flash_mutex` 并喂 TWDT（`<=500ms`）；受控重启/回滚前调用 `edge_syslog_flush(timeout_ms)`；旧版 `0xA55A` 条目冷启动安全忽略并在后续擦写回收。
 - 恢复: `scan_syslog_partition()` 按全局最大有效 `seq_id` 定位 `s_log_write_off` 与 `s_log_wrapped`（整槽位非全 `0xFF` 脏槽对齐至下一扇区），消除满环停在扇区边界无 `0xFFFF` 空槽时的误重置缺陷。
-- 跃迁: `EMPTY` + `write` -> `ACTIVE`；写满回绕 -> `WRAPPED`；`read_reverse` 遇非 `V2` 或序号逆转停止
-- 错误码: `ESP_ERR_INVALID_STATE`(未初始化或参数空)、`ESP_ERR_INVALID_ARG`(`fmt` 为空)
+- 跃迁: `EMPTY` + `write`/`flush` -> `ACTIVE`；写满回绕 -> `WRAPPED`；`read_reverse` 遇非 `V2` 或序号逆转停止
+- 错误码: `ESP_ERR_INVALID_STATE`(未初始化或参数空)、`ESP_ERR_INVALID_ARG`(`fmt` 为空)、`ESP_ERR_NO_MEM`(异步队列满丢弃)、`ESP_ERR_TIMEOUT`(`edge_syslog_flush` 超时)
 
 ### 模块: `edge_ota` (双分区 OTA 与防变砖回滚)
 - Owner: `components/edge_ota/edge_ota.c`（`s_ota_lock` 临界区保护 `s_ota_state`，独立任务 `edge_ota_task` Core 0 / 8KB 栈）

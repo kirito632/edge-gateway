@@ -70,7 +70,7 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: Wokwi 仿真 + MQTTX 连续下发 `set_relay` / `set_interval` 并切换 `[N]` 断网键，无 TWDT 复位或帧错乱
 
-- [ ] 3. NOR Flash 掉电原子提交、Syslog 恢复修复与异步日志落盘 (`M3`: `G3`)
+- [x] 3. NOR Flash 掉电原子提交、Syslog 恢复修复与异步日志落盘 (`M3`: `G3`)
   - [x] 3.1 实现 `edge_cache` 两阶段掉电原子写入与坏槽位持久化作废 ([design.md §2.3, §4](design.md))
     - Meta: `Track: R | Redlines: #2, #6 | Verify: full | Depends on: 1.3`
     - Files: `components/edge_storage/edge_storage.c`, `components/edge_storage/include/edge_storage.h`, `tests/host_c/test_host_runner.c`, `tests/test_cache_ring_recovery.py` (sync: `ai-workflow/STATES.md`)
@@ -90,7 +90,7 @@
       - 宿主机 C 单测覆盖未满环、跨扇区满环回绕、恰好停在扇区首地址掉电及跨多次重启倒序分页读取用例。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
 
-  - [ ] 3.3 将 `syslog` 落盘改为异步后台队列并解耦 NVS 锁争用 ([design.md §2.3, §4](design.md))
+  - [x] 3.3 将 `syslog` 落盘改为异步后台队列并解耦 NVS 锁争用 ([design.md §2.3, §4](design.md))
     - Meta: `Track: R | Redlines: #6 | Verify: full | Depends on: 3.2`
     - Files: `components/edge_storage/edge_storage.c`, `components/edge_storage/include/edge_storage.h`, `main/app_main.c`, `components/edge_ota/edge_ota.c` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -100,7 +100,7 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: 在 3.4 Checkpoint 验证日志高频写入期间 LVGL 翻页响应及远程 `reboot` / `rollback` 尾日志留存
 
-  - [ ] 3.4 Checkpoint — M3 掉电一致性与异步日志实测收口
+  - [x] 3.4 Checkpoint — M3 掉电一致性与异步日志实测收口
     - Meta: `Track: N | Redlines: none | Verify: full | Depends on: 3.1, 3.2, 3.3`
     - Files: none
     - Spec:

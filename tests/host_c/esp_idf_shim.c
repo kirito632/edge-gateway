@@ -30,6 +30,7 @@ static int64_t  s_time_us            = 1000000LL;
 
 /* ---- Simulated Mutex ---- */
 typedef struct {
+    bool is_binary;
     bool locked;
 } shim_mutex_t;
 
@@ -177,9 +178,28 @@ uint32_t esp_random(void)
     return 0x12345678U;
 }
 
+typedef struct {
+    uint8_t    *buf;
+    UBaseType_t cap;
+    UBaseType_t item_size;
+    UBaseType_t head;
+    UBaseType_t tail;
+    UBaseType_t count;
+} shim_queue_t;
+
 SemaphoreHandle_t xSemaphoreCreateMutex(void)
 {
     shim_mutex_t *m = (shim_mutex_t *)calloc(1, sizeof(shim_mutex_t));
+    return (SemaphoreHandle_t)m;
+}
+
+SemaphoreHandle_t xSemaphoreCreateBinary(void)
+{
+    shim_mutex_t *m = (shim_mutex_t *)calloc(1, sizeof(shim_mutex_t));
+    if (m) {
+        m->is_binary = true;
+        m->locked = true;
+    }
     return (SemaphoreHandle_t)m;
 }
 
@@ -197,16 +217,109 @@ BaseType_t xSemaphoreTake(SemaphoreHandle_t sem, TickType_t ticks)
 BaseType_t xSemaphoreGive(SemaphoreHandle_t sem)
 {
     shim_mutex_t *m = (shim_mutex_t *)sem;
-    if (!m || !m->locked) {
+    if (!m) {
+        return pdFALSE;
+    }
+    if (!m->is_binary && !m->locked) {
         return pdFALSE;
     }
     m->locked = false;
     return pdTRUE;
 }
 
+QueueHandle_t xQueueCreate(UBaseType_t uxQueueLength, UBaseType_t uxItemSize)
+{
+    if (uxQueueLength == 0 || uxItemSize == 0) {
+        return NULL;
+    }
+    shim_queue_t *q = (shim_queue_t *)calloc(1, sizeof(shim_queue_t));
+    if (!q) {
+        return NULL;
+    }
+    q->buf = (uint8_t *)calloc(uxQueueLength, uxItemSize);
+    if (!q->buf) {
+        free(q);
+        return NULL;
+    }
+    q->cap = uxQueueLength;
+    q->item_size = uxItemSize;
+    return (QueueHandle_t)q;
+}
+
+BaseType_t xQueueSend(QueueHandle_t xQueue, const void *pvItemToQueue, TickType_t xTicksToWait)
+{
+    (void)xTicksToWait;
+    shim_queue_t *q = (shim_queue_t *)xQueue;
+    if (!q || !pvItemToQueue || q->count >= q->cap) {
+        return pdFALSE;
+    }
+    memcpy(q->buf + (q->tail * q->item_size), pvItemToQueue, q->item_size);
+    q->tail = (q->tail + 1U) % q->cap;
+    q->count++;
+    return pdTRUE;
+}
+
+BaseType_t xQueueReceive(QueueHandle_t xQueue, void *pvBuffer, TickType_t xTicksToWait)
+{
+    (void)xTicksToWait;
+    shim_queue_t *q = (shim_queue_t *)xQueue;
+    if (!q || !pvBuffer || q->count == 0) {
+        return pdFALSE;
+    }
+    memcpy(pvBuffer, q->buf + (q->head * q->item_size), q->item_size);
+    q->head = (q->head + 1U) % q->cap;
+    q->count--;
+    return pdTRUE;
+}
+
+UBaseType_t uxQueueMessagesWaiting(QueueHandle_t xQueue)
+{
+    shim_queue_t *q = (shim_queue_t *)xQueue;
+    return q ? q->count : 0;
+}
+
+BaseType_t xTaskCreatePinnedToCore(TaskFunction_t pxTaskCode, const char *pcName,
+                                   uint32_t usStackDepth, void *pvParameters,
+                                   UBaseType_t uxPriority, TaskHandle_t *pxCreatedTask,
+                                   BaseType_t xCoreID)
+{
+    (void)pxTaskCode;
+    (void)pcName;
+    (void)usStackDepth;
+    (void)pvParameters;
+    (void)uxPriority;
+    (void)xCoreID;
+    if (pxCreatedTask) {
+        *pxCreatedTask = NULL;
+    }
+    return pdPASS;
+}
+
 void vTaskDelay(TickType_t ticks)
 {
     s_time_us += (int64_t)ticks * 1000LL;
+}
+
+void vTaskDelete(TaskHandle_t xTaskToDelete)
+{
+    (void)xTaskToDelete;
+}
+
+esp_err_t esp_task_wdt_add(TaskHandle_t task_handle)
+{
+    (void)task_handle;
+    return ESP_OK;
+}
+
+esp_err_t esp_task_wdt_reset(void)
+{
+    return ESP_OK;
+}
+
+esp_err_t esp_task_wdt_delete(TaskHandle_t task_handle)
+{
+    (void)task_handle;
+    return ESP_OK;
 }
 
 esp_err_t nvs_flash_init(void)

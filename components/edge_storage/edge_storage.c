@@ -3,10 +3,13 @@
 #include "esp_rom_crc.h"
 #include "esp_timer.h"
 #include "esp_log.h"
+#include "esp_task_wdt.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +32,8 @@ static const char *TAG = "edge_storage";
 #define SYSLOG_ENTRY_SIZE    64U
 /* v2 syslog magic adds monotonic seq_id + truncated boot_id for sector-boundary wrap recovery */
 #define SYSLOG_MAGIC_V2      0xA55BU
+#define SYSLOG_QUEUE_DEPTH   32U
+#define SYSLOG_BATCH_MAX     8U
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;
@@ -49,12 +54,21 @@ typedef struct __attribute__((packed)) {
     char     msg[SYSLOG_ENTRY_SIZE - 12];
 } syslog_entry_t;
 
+typedef struct {
+    gw_log_level_t level;
+    uint32_t       timestamp_ms;
+    char           msg[SYSLOG_ENTRY_SIZE - 12];
+} syslog_queue_item_t;
+
 _Static_assert(sizeof(cache_entry_t) == CACHE_ENTRY_SIZE, "cache_entry_t size mismatch");
 _Static_assert(sizeof(syslog_entry_t) == SYSLOG_ENTRY_SIZE, "syslog_entry_t size mismatch");
 
 static const esp_partition_t *s_cache_part = NULL;
 static const esp_partition_t *s_log_part   = NULL;
 static SemaphoreHandle_t s_flash_mutex     = NULL;
+static SemaphoreHandle_t s_cfg_mutex       = NULL;
+static QueueHandle_t     s_log_queue       = NULL;
+static TaskHandle_t      s_log_task        = NULL;
 
 static uint32_t s_cache_write_off     = 0;
 static uint32_t s_cache_read_off      = 0;
@@ -69,6 +83,8 @@ static uint32_t s_log_valid_cnt = 0;
 static uint32_t s_log_next_seq  = 1;
 static bool     s_log_wrapped   = false;
 static uint32_t s_boot_id       = 0;
+static uint32_t s_log_drop_cnt  = 0;
+static volatile bool s_log_writer_busy = false;
 
 static bool slot_is_all_ff(const uint8_t *buf, size_t len)
 {
@@ -270,6 +286,8 @@ static void scan_syslog_partition(void)
     s_log_wrapped   = wrapped;
 }
 
+static void syslog_writer_task(void *arg);
+
 esp_err_t edge_storage_init(void)
 {
     esp_err_t nvs_ret = nvs_flash_init();
@@ -286,10 +304,31 @@ esp_err_t edge_storage_init(void)
         return nvs_ret;
     }
 
-    s_flash_mutex = xSemaphoreCreateMutex();
     if (!s_flash_mutex) {
-        return ESP_ERR_NO_MEM;
+        s_flash_mutex = xSemaphoreCreateMutex();
+        if (!s_flash_mutex) {
+            return ESP_ERR_NO_MEM;
+        }
     }
+    if (!s_cfg_mutex) {
+        s_cfg_mutex = xSemaphoreCreateMutex();
+        if (!s_cfg_mutex) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    if (!s_log_queue) {
+        s_log_queue = xQueueCreate(SYSLOG_QUEUE_DEPTH, sizeof(syslog_queue_item_t));
+        if (!s_log_queue) {
+            return ESP_ERR_NO_MEM;
+        }
+    } else {
+        /* Discard stale un-flushed RAM items across simulated reboots */
+        syslog_queue_item_t stale;
+        while (xQueueReceive(s_log_queue, &stale, 0) == pdTRUE) {
+        }
+    }
+    s_log_drop_cnt    = 0;
+    s_log_writer_busy = false;
 
     s_cache_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x80, "cache");
     s_log_part   = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x81, "syslog");
@@ -301,6 +340,14 @@ esp_err_t edge_storage_init(void)
     init_persistent_boot_id();
     scan_cache_partition();
     scan_syslog_partition();
+
+    if (!s_log_task) {
+        if (xTaskCreatePinnedToCore(syslog_writer_task, "syslog_wr", 3072, NULL, 2, &s_log_task, 0) != pdPASS) {
+            ESP_LOGE(TAG, "Failed to create syslog_wr task");
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
     ESP_LOGI(TAG, "Storage ready: boot_id=%lu cache(w=%lu, r=%lu, pending=%lu, next_seq=%lu) syslog(w=%lu, cnt=%lu)",
              (unsigned long)s_boot_id,
              (unsigned long)s_cache_write_off, (unsigned long)s_cache_read_off,
@@ -533,12 +580,8 @@ esp_err_t edge_cache_ack(void)
     return err;
 }
 
-esp_err_t edge_syslog_write(gw_log_level_t level, const char *msg)
+static esp_err_t syslog_write_one_locked(const syslog_queue_item_t *item)
 {
-    if (!msg || !s_log_part || !s_flash_mutex) return ESP_ERR_INVALID_STATE;
-
-    xSemaphoreTake(s_flash_mutex, portMAX_DELAY);
-
     if (s_log_write_off + SYSLOG_ENTRY_SIZE > s_log_part->size) {
         s_log_write_off = 0;
         s_log_wrapped = true;
@@ -550,7 +593,6 @@ esp_err_t edge_syslog_write(gw_log_level_t level, const char *msg)
         }
         esp_err_t err = esp_partition_erase_range(s_log_part, s_log_write_off, FLASH_SECTOR_SIZE);
         if (err != ESP_OK) {
-            xSemaphoreGive(s_flash_mutex);
             return err;
         }
     }
@@ -558,11 +600,11 @@ esp_err_t edge_syslog_write(gw_log_level_t level, const char *msg)
     syslog_entry_t entry;
     memset(&entry, 0xFF, sizeof(entry));
     entry.magic        = SYSLOG_MAGIC_V2;
-    entry.level        = (uint8_t)level;
+    entry.level        = (uint8_t)item->level;
     entry.boot_id_lo   = (uint8_t)(s_boot_id & 0xFFU);
     entry.seq_id       = s_log_next_seq;
-    entry.timestamp_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
-    strncpy(entry.msg, msg, sizeof(entry.msg) - 1);
+    entry.timestamp_ms = item->timestamp_ms;
+    strncpy(entry.msg, item->msg, sizeof(entry.msg) - 1);
     entry.msg[sizeof(entry.msg) - 1] = '\0';
 
     esp_err_t err = esp_partition_write(s_log_part, s_log_write_off, &entry, sizeof(entry));
@@ -575,9 +617,86 @@ esp_err_t edge_syslog_write(gw_log_level_t level, const char *msg)
         s_log_next_seq = (s_log_next_seq >= 0xFFFFFFFEU) ? 1U : (s_log_next_seq + 1U);
         s_log_valid_cnt++;
     }
-
-    xSemaphoreGive(s_flash_mutex);
     return err;
+}
+
+static void syslog_writer_task(void *arg)
+{
+    (void)arg;
+    (void)esp_task_wdt_add(NULL);
+    syslog_queue_item_t item;
+
+    for (;;) {
+        if (xQueueReceive(s_log_queue, &item, pdMS_TO_TICKS(500)) == pdTRUE) {
+            s_log_writer_busy = true;
+            if (xSemaphoreTake(s_flash_mutex, portMAX_DELAY) == pdTRUE) {
+                (void)syslog_write_one_locked(&item);
+                for (uint32_t i = 1; i < SYSLOG_BATCH_MAX; i++) {
+                    if (xQueueReceive(s_log_queue, &item, 0) != pdTRUE) {
+                        break;
+                    }
+                    (void)syslog_write_one_locked(&item);
+                }
+                xSemaphoreGive(s_flash_mutex);
+            }
+            s_log_writer_busy = false;
+        }
+        (void)esp_task_wdt_reset();
+    }
+}
+
+esp_err_t edge_syslog_write(gw_log_level_t level, const char *msg)
+{
+    if (!msg || !s_log_part || !s_log_queue) return ESP_ERR_INVALID_STATE;
+
+    syslog_queue_item_t item;
+    item.level        = level;
+    item.timestamp_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
+    strncpy(item.msg, msg, sizeof(item.msg) - 1);
+    item.msg[sizeof(item.msg) - 1] = '\0';
+
+    if (xQueueSend(s_log_queue, &item, 0) != pdTRUE) {
+        s_log_drop_cnt++;
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+esp_err_t edge_syslog_flush(uint32_t timeout_ms)
+{
+    if (!s_log_part || !s_log_queue || !s_flash_mutex) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (!s_log_task) {
+        /* Host test environment without background FreeRTOS scheduler: drain directly */
+        xSemaphoreTake(s_flash_mutex, portMAX_DELAY);
+        syslog_queue_item_t item;
+        esp_err_t err = ESP_OK;
+        while (xQueueReceive(s_log_queue, &item, 0) == pdTRUE) {
+            esp_err_t werr = syslog_write_one_locked(&item);
+            if (werr != ESP_OK && err == ESP_OK) {
+                err = werr;
+            }
+        }
+        xSemaphoreGive(s_flash_mutex);
+        return err;
+    }
+
+    int64_t start_us   = esp_timer_get_time();
+    int64_t timeout_us = (int64_t)timeout_ms * 1000LL;
+    while (uxQueueMessagesWaiting(s_log_queue) > 0 || s_log_writer_busy) {
+        if ((esp_timer_get_time() - start_us) >= timeout_us) {
+            return ESP_ERR_TIMEOUT;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return ESP_OK;
+}
+
+uint32_t edge_syslog_drop_count(void)
+{
+    return s_log_drop_cnt;
 }
 
 esp_err_t edge_syslog_writef(gw_log_level_t level, const char *fmt, ...)
@@ -675,21 +794,21 @@ esp_err_t edge_config_load(gateway_config_t *out_cfg)
     }
     fill_default_config(out_cfg);
 
-    if (!s_flash_mutex) {
+    if (!s_cfg_mutex) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    xSemaphoreTake(s_flash_mutex, portMAX_DELAY);
+    xSemaphoreTake(s_cfg_mutex, portMAX_DELAY);
     nvs_handle_t h = 0;
     esp_err_t err = nvs_open(NVS_NS_CFG, NVS_READONLY, &h);
     if (err == ESP_ERR_NVS_NOT_FOUND) {
-        xSemaphoreGive(s_flash_mutex);
+        xSemaphoreGive(s_cfg_mutex);
         ESP_LOGI(TAG, "NVS config not found, using defaults (poll=%lums, relay=0)",
                  (unsigned long)out_cfg->poll_interval_ms);
         return ESP_OK;
     }
     if (err != ESP_OK) {
-        xSemaphoreGive(s_flash_mutex);
+        xSemaphoreGive(s_cfg_mutex);
         return err;
     }
 
@@ -706,7 +825,7 @@ esp_err_t edge_config_load(gateway_config_t *out_cfg)
     }
 
     nvs_close(h);
-    xSemaphoreGive(s_flash_mutex);
+    xSemaphoreGive(s_cfg_mutex);
 
     ESP_LOGI(TAG, "Loaded NVS config: poll=%lums, relay=%d",
              (unsigned long)out_cfg->poll_interval_ms, out_cfg->relay_state ? 1 : 0);
@@ -720,15 +839,15 @@ esp_err_t edge_config_save(const gateway_config_t *cfg)
         cfg->poll_interval_ms > GW_CFG_POLL_INTERVAL_MAX_MS) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (!s_flash_mutex) {
+    if (!s_cfg_mutex) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    xSemaphoreTake(s_flash_mutex, portMAX_DELAY);
+    xSemaphoreTake(s_cfg_mutex, portMAX_DELAY);
     nvs_handle_t h = 0;
     esp_err_t err = nvs_open(NVS_NS_CFG, NVS_READWRITE, &h);
     if (err != ESP_OK) {
-        xSemaphoreGive(s_flash_mutex);
+        xSemaphoreGive(s_cfg_mutex);
         return err;
     }
 
@@ -738,7 +857,7 @@ esp_err_t edge_config_save(const gateway_config_t *cfg)
         err = nvs_set_u32(h, NVS_KEY_POLL_MS, cfg->poll_interval_ms);
         if (err != ESP_OK) {
             nvs_close(h);
-            xSemaphoreGive(s_flash_mutex);
+            xSemaphoreGive(s_cfg_mutex);
             return err;
         }
         dirty = true;
@@ -750,7 +869,7 @@ esp_err_t edge_config_save(const gateway_config_t *cfg)
         err = nvs_set_u8(h, NVS_KEY_RELAY, new_relay);
         if (err != ESP_OK) {
             nvs_close(h);
-            xSemaphoreGive(s_flash_mutex);
+            xSemaphoreGive(s_cfg_mutex);
             return err;
         }
         dirty = true;
@@ -761,7 +880,7 @@ esp_err_t edge_config_save(const gateway_config_t *cfg)
     }
 
     nvs_close(h);
-    xSemaphoreGive(s_flash_mutex);
+    xSemaphoreGive(s_cfg_mutex);
     return err;
 }
 
@@ -770,11 +889,11 @@ esp_err_t edge_config_reset(gateway_config_t *out_defaults)
     if (out_defaults) {
         fill_default_config(out_defaults);
     }
-    if (!s_flash_mutex) {
+    if (!s_cfg_mutex) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    xSemaphoreTake(s_flash_mutex, portMAX_DELAY);
+    xSemaphoreTake(s_cfg_mutex, portMAX_DELAY);
     nvs_handle_t h = 0;
     esp_err_t err = nvs_open(NVS_NS_CFG, NVS_READWRITE, &h);
     if (err == ESP_OK) {
@@ -784,6 +903,6 @@ esp_err_t edge_config_reset(gateway_config_t *out_defaults)
         }
         nvs_close(h);
     }
-    xSemaphoreGive(s_flash_mutex);
+    xSemaphoreGive(s_cfg_mutex);
     return err;
 }

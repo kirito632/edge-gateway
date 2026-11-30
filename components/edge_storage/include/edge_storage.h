@@ -96,14 +96,24 @@ esp_err_t edge_cache_peek(char *out_json, size_t max_len, size_t *out_len);
 esp_err_t edge_cache_ack(void);
 
 /**
- * @brief Append a structured log entry into the syslog Flash partition.
+ * @brief Append a structured log entry into the async syslog queue (non-blocking).
  */
 esp_err_t edge_syslog_write(gw_log_level_t level, const char *msg);
 
 /**
- * @brief Append a printf-formatted log entry into the syslog Flash partition.
+ * @brief Append a printf-formatted log entry into the async syslog queue (non-blocking).
  */
 esp_err_t edge_syslog_writef(gw_log_level_t level, const char *fmt, ...);
+
+/**
+ * @brief Wait for queued syslog entries to be flushed to NOR Flash.
+ */
+esp_err_t edge_syslog_flush(uint32_t timeout_ms);
+
+/**
+ * @brief Return cumulative count of syslog entries dropped due to full async queue since boot.
+ */
+uint32_t edge_syslog_drop_count(void);
 
 /**
  * @brief Return total valid log entries currently stored in the syslog Flash partition.

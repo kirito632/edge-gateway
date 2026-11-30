@@ -141,6 +141,7 @@ esp_err_t edge_ota_rollback_and_reboot(const char *reason)
 
     ESP_LOGE(TAG, "Triggering OTA rollback & reboot (reason: %s)...", why);
     edge_syslog_writef(GW_LOG_ERROR, "OTA rollback: %s", why);
+    (void)edge_syslog_flush(1000);
     vTaskDelay(pdMS_TO_TICKS(300));
 
     esp_err_t err = esp_ota_mark_app_invalid_rollback_and_reboot();
@@ -248,6 +249,7 @@ static void ota_worker_task(void *arg)
 
     ESP_LOGI(TAG, "OTA succeeded (v%s). Rebooting into new partition for self-test...", new_ver);
     edge_syslog_writef(GW_LOG_INFO, "OTA OK v%s, reboot", new_ver);
+    (void)edge_syslog_flush(1000);
 
     if (params->done_cb) {
         params->done_cb(ESP_OK, new_ver, NULL, params->user_ctx);

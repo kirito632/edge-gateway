@@ -373,6 +373,7 @@ static void handle_single_command(const char *payload)
     } else if (trigger_reboot) {
         ESP_LOGW(TAG, "Rebooting gateway on remote MQTT command...");
         vTaskDelay(pdMS_TO_TICKS(500));
+        (void)edge_syslog_flush(1000);
         esp_restart();
     }
 }

@@ -274,6 +274,7 @@ static void test_syslog_v2_sector_boundary_wrap_and_reverse_read(void)
     for (uint32_t i = 1; i <= 10U; i++) {
         ASSERT_EQ_ERR(edge_syslog_writef(GW_LOG_INFO, "msg-%lu", (unsigned long)i), ESP_OK, "syslog write");
     }
+    ASSERT_EQ_ERR(edge_syslog_flush(1000U), ESP_OK, "flush underfilled syslog");
     ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "reboot underfilled syslog");
     ASSERT_EQ_U32(edge_syslog_count(), 10U, "underfilled count == 10");
 
@@ -291,6 +292,9 @@ static void test_syslog_v2_sector_boundary_wrap_and_reverse_read(void)
     const uint32_t write_total = total_slots + (per_sector * 3U); /* wraps & stops at sector 3 boundary */
     for (uint32_t i = 1; i <= write_total; i++) {
         ASSERT_EQ_ERR(edge_syslog_writef(GW_LOG_WARN, "wrap-%lu", (unsigned long)i), ESP_OK, "syslog wrap");
+        if ((i % 16U) == 0U || i == write_total) {
+            ASSERT_EQ_ERR(edge_syslog_flush(1000U), ESP_OK, "syslog wrap flush");
+        }
     }
 
     /* Reboot twice to verify pointer & sequence continuity across multiple boots */
@@ -309,11 +313,39 @@ static void test_syslog_v2_sector_boundary_wrap_and_reverse_read(void)
     ASSERT_TRUE(strcmp(recs[0].msg, expected) == 0, "paginated offset matches");
 
     ASSERT_EQ_ERR(edge_syslog_write(GW_LOG_ERROR, "post-boot-log"), ESP_OK, "write after boundary reboot");
+    ASSERT_EQ_ERR(edge_syslog_flush(1000U), ESP_OK, "flush post-boot-log");
     ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "reboot 2");
     n = edge_syslog_read_reverse(0U, recs, 1U);
     ASSERT_EQ_U32((uint32_t)n, 1U, "read post-boot newest");
     ASSERT_TRUE(strcmp(recs[0].msg, "post-boot-log") == 0, "post-boot log at head");
     ASSERT_EQ_U32(shim_nor_illegal_write_count(), 0U, "zero illegal NOR writes in syslog");
+}
+
+static void test_async_syslog_queue_drop_and_flush(void)
+{
+    shim_reset_all();
+    ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "init async syslog test");
+
+    /* Fill bounded queue (depth 32) without flushing */
+    for (uint32_t i = 1; i <= 32U; i++) {
+        ASSERT_EQ_ERR(edge_syslog_writef(GW_LOG_INFO, "q-%lu", (unsigned long)i), ESP_OK, "queue fill");
+    }
+    ASSERT_EQ_U32(edge_syslog_count(), 0U, "not yet flushed to flash");
+    ASSERT_EQ_U32(edge_syslog_drop_count(), 0U, "zero drops when queue not full");
+
+    /* Overflow by 5 entries -> non-blocking drop + counter */
+    for (uint32_t i = 0; i < 5U; i++) {
+        ASSERT_EQ_ERR(edge_syslog_write(GW_LOG_WARN, "overflow"), ESP_ERR_NO_MEM, "queue full drop");
+    }
+    ASSERT_EQ_U32(edge_syslog_drop_count(), 5U, "drop count == 5");
+
+    /* Flush writes all 32 queued entries to Flash */
+    ASSERT_EQ_ERR(edge_syslog_flush(1000U), ESP_OK, "flush full queue");
+    ASSERT_EQ_U32(edge_syslog_count(), 32U, "32 entries flushed");
+
+    edge_syslog_record_t newest;
+    ASSERT_EQ_U32((uint32_t)edge_syslog_read_reverse(0U, &newest, 1U), 1U, "read newest flushed");
+    ASSERT_TRUE(strcmp(newest.msg, "q-32") == 0, "newest is q-32");
 }
 
 int main(void)
@@ -325,11 +357,12 @@ int main(void)
     test_modbus_crc16_vectors();
     test_cache_two_phase_power_loss_all_offsets();
     test_syslog_v2_sector_boundary_wrap_and_reverse_read();
+    test_async_syslog_queue_drop_and_flush();
 
     if (s_failures != 0) {
         fprintf(stderr, "Host C suite failed with %d failure(s).\n", s_failures);
         return 1;
     }
-    printf("Host C suite: all 7 test groups PASSED.\n");
+    printf("Host C suite: all 8 test groups PASSED.\n");
     return 0;
 }
