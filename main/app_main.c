@@ -4,6 +4,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "esp_log.h"
+#include "esp_partition.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_task_wdt.h"
@@ -44,6 +45,52 @@ static volatile bool     s_mqtt_task_alive   = false;
 static volatile bool     s_live_task_alive   = false;
 static bool              s_ota_self_test_done = false;
 static int64_t           s_boot_time_us      = 0;
+static esp_reset_reason_t s_reset_reason     = ESP_RST_UNKNOWN;
+static bool              s_coredump_part_found = false;
+static TaskHandle_t      s_sensor_task_handle      = NULL;
+static TaskHandle_t      s_mqtt_live_task_handle   = NULL;
+static TaskHandle_t      s_mqtt_upload_task_handle = NULL;
+
+static const char *reset_reason_to_str(esp_reset_reason_t reason)
+{
+    switch (reason) {
+    case ESP_RST_POWERON:    return "poweron";
+    case ESP_RST_EXT:        return "ext";
+    case ESP_RST_SW:         return "sw";
+    case ESP_RST_PANIC:      return "panic";
+    case ESP_RST_INT_WDT:    return "int_wdt";
+    case ESP_RST_TASK_WDT:   return "task_wdt";
+    case ESP_RST_WDT:        return "wdt";
+    case ESP_RST_DEEPSLEEP:  return "deepsleep";
+    case ESP_RST_BROWNOUT:   return "brownout";
+    case ESP_RST_SDIO:       return "sdio";
+    case ESP_RST_USB:        return "usb";
+    case ESP_RST_JTAG:       return "jtag";
+    case ESP_RST_EFUSE:      return "efuse";
+    case ESP_RST_PWR_GLITCH: return "pwr_glitch";
+    case ESP_RST_CPU_LOCKUP: return "cpu_lockup";
+    default:                 return "unknown";
+    }
+}
+
+static bool is_abnormal_reset_reason(esp_reset_reason_t reason)
+{
+    return reason == ESP_RST_PANIC ||
+           reason == ESP_RST_INT_WDT ||
+           reason == ESP_RST_TASK_WDT ||
+           reason == ESP_RST_WDT ||
+           reason == ESP_RST_BROWNOUT ||
+           reason == ESP_RST_PWR_GLITCH ||
+           reason == ESP_RST_CPU_LOCKUP;
+}
+
+static uint32_t task_stack_hwm_bytes(TaskHandle_t handle)
+{
+    if (!handle) {
+        return 0;
+    }
+    return (uint32_t)(uxTaskGetStackHighWaterMark(handle) * sizeof(StackType_t));
+}
 
 static int format_telemetry_json(const telemetry_record_t *rec, char *buf, size_t buf_size)
 {
@@ -301,10 +348,23 @@ static void handle_single_command(const char *payload)
                 cJSON_AddNumberToObject(ack, "cache_pending", (double)edge_cache_pending_count());
                 cJSON_AddNumberToObject(ack, "cache_drained", (double)edge_cache_total_drained());
                 cJSON_AddNumberToObject(ack, "free_heap", (double)esp_get_free_heap_size());
+                cJSON_AddNumberToObject(ack, "min_free_heap", (double)esp_get_minimum_free_heap_size());
                 cJSON_AddNumberToObject(ack, "uptime_s", (double)(esp_timer_get_time() / 1000000ULL));
+                cJSON_AddStringToObject(ack, "reset_reason", reset_reason_to_str(s_reset_reason));
+                cJSON_AddBoolToObject(ack, "coredump_part", s_coredump_part_found);
                 cJSON_AddBoolToObject(ack, "time_synced", net_mqtt_is_time_synced());
                 cJSON_AddNumberToObject(ack, "epoch_s", (double)net_mqtt_get_epoch_sec());
                 cJSON_AddBoolToObject(ack, "cmd_auth_required", CMD_AUTH_REQUIRED_FLAG ? true : false);
+                cJSON *stack_hwm = cJSON_AddObjectToObject(ack, "stack_hwm");
+                if (stack_hwm) {
+                    cJSON_AddNumberToObject(stack_hwm, "sensor_poll", (double)task_stack_hwm_bytes(s_sensor_task_handle));
+                    cJSON_AddNumberToObject(stack_hwm, "mqtt_live", (double)task_stack_hwm_bytes(s_mqtt_live_task_handle));
+                    cJSON_AddNumberToObject(stack_hwm, "mqtt_upload", (double)task_stack_hwm_bytes(s_mqtt_upload_task_handle));
+                    cJSON_AddNumberToObject(stack_hwm, "syslog_wr", (double)edge_syslog_get_task_stack_hwm_bytes());
+#if CONFIG_GATEWAY_UI_ENABLE
+                    cJSON_AddNumberToObject(stack_hwm, "ui_ctrl", (double)gateway_ui_get_ctrl_stack_hwm_bytes());
+#endif
+                }
                 edge_syslog_write(GW_LOG_INFO, "CMD: get_status");
             } else if (strcmp(cmd, "ota") == 0) {
                 cJSON *url_item   = cJSON_GetObjectItemCaseSensitive(root, "url");
@@ -716,6 +776,25 @@ void app_main(void)
     ESP_ERROR_CHECK(edge_storage_init());
     (void)cmd_auth_init();
 
+    s_reset_reason = esp_reset_reason();
+    const char *rst_str = reset_reason_to_str(s_reset_reason);
+    ESP_LOGI(TAG, "Reset reason: %s (%d)", rst_str, (int)s_reset_reason);
+    edge_syslog_writef(is_abnormal_reset_reason(s_reset_reason) ? GW_LOG_WARN : GW_LOG_INFO,
+                       "Reset: %s", rst_str);
+
+    const esp_partition_t *cd_part = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, NULL);
+    if (cd_part) {
+        s_coredump_part_found = true;
+        ESP_LOGI(TAG, "Coredump partition ready: '%s' @ 0x%lx (%lu KB)",
+                 cd_part->label, (unsigned long)cd_part->address,
+                 (unsigned long)(cd_part->size / 1024U));
+    } else {
+        s_coredump_part_found = false;
+        ESP_LOGW(TAG, "Coredump partition not found (legacy partition table?) - flash coredump disabled");
+        edge_syslog_write(GW_LOG_WARN, "No coredump partition");
+    }
+
     edge_ota_info_t ota_info;
     edge_ota_get_info(&ota_info);
     ESP_LOGI(TAG, "Firmware: v%s | Partition: %s | OTA state: %s | Rollback: %s",
@@ -771,9 +850,9 @@ void app_main(void)
     ESP_ERROR_CHECK(gateway_ui_init());
 #endif
 
-    xTaskCreatePinnedToCore(sensor_poll_task, "sensor_poll", 4096, NULL, 5, NULL, 1);
-    xTaskCreatePinnedToCore(mqtt_live_task,   "mqtt_live",   3584, NULL, 4, NULL, 0);
-    xTaskCreatePinnedToCore(mqtt_upload_task, "mqtt_upload", 5120, NULL, 4, NULL, 0);
+    xTaskCreatePinnedToCore(sensor_poll_task, "sensor_poll", 4096, NULL, 5, &s_sensor_task_handle, 1);
+    xTaskCreatePinnedToCore(mqtt_live_task,   "mqtt_live",   3584, NULL, 4, &s_mqtt_live_task_handle, 0);
+    xTaskCreatePinnedToCore(mqtt_upload_task, "mqtt_upload", 5120, NULL, 4, &s_mqtt_upload_task_handle, 0);
 
     ESP_LOGI(TAG, "All gateway tasks started (Core 1: sensor/UI, Core 0: Wi-Fi/MQTT live+history/Flash)");
 }

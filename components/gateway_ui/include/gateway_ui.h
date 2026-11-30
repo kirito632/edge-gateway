@@ -34,6 +34,11 @@ void gateway_ui_update_state(const gateway_ui_state_t *state);
  */
 void gateway_ui_wake(void);
 
+/**
+ * @brief Return remaining stack high-water mark (in bytes) of the UI control task, or 0 if not running.
+ */
+uint32_t gateway_ui_get_ctrl_stack_hwm_bytes(void);
+
 #ifdef __cplusplus
 }
 #endif

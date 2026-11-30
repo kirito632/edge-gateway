@@ -10,7 +10,8 @@
 |---|---|---|---|
 | `net_mqtt` (QoS0 非阻塞直发、QoS1 PUBACK、SNTP 与 MQTTS) | `components/net_mqtt/net_mqtt.c` | 无自动化（双配置 `idf.py build` + Wokwi/MQTTX 手工验收） | m5-auth-tls-ota / 2026-11-30 |
 | `cmd_auth` (下行指令 HMAC-SHA256 与防重放鉴权) | `main/cmd_auth.c` | `tests/test_cmd_auth.py` + 双配置 `idf.py build` | m5-auth-tls-ota / 2026-11-30 |
-| `app_main` (双通道遥测、批量补传、指令鉴权与 OTA 自检) | `main/app_main.c` | `tests/test_dual_channel_payload.py` + `tests/test_cmd_auth.py` + `idf.py build` | m5-auth-tls-ota / 2026-11-30 |
+| `app_main` (双通道遥测、批量补传、指令鉴权、OTA 自检与运行时诊断) | `main/app_main.c` | `tests/test_dual_channel_payload.py` + `tests/test_cmd_auth.py` + `tests/test_partition_layout.py` + `idf.py build` | m6-ui-coredump / 2026-11-30 |
+| `gateway_ui` (LVGL 脏检查按需重绘、GPIO 边沿中断消抖与 10s 息屏) | `components/gateway_ui/gateway_ui.c` | `idf.py build` + Wokwi ILI9341/四键手工验收 | m6-ui-coredump / 2026-11-30 |
 | `modbus_rtu` (RS485 半双工互斥、异常帧与在线质量掩码) | `components/modbus_rtu/modbus_rtu.c` | `tests/test_modbus_protocol.py` + `tests/test_c_host_suite.py` + `idf.py build` | m4-compact-cache / 2026-11-30 |
 | `edge_config` (NVS 参数与 `boot_id` 持久化) | `components/edge_storage/edge_storage.c` | `tests/test_c_host_suite.py` + `idf.py build` | m3-async-syslog / 2026-11-30 |
 | `edge_cache` (NOR Flash 紧凑缓存 v3 与 v2 兼容) | `components/edge_storage/edge_storage.c` | `tests/test_c_host_suite.py` | m4-compact-cache / 2026-11-30 |
@@ -35,13 +36,21 @@
 - 跃迁: 收到指令 JSON -> 校验密钥/必填字段 -> 校验时间窗 -> 校验 `nonce` 重放 -> 校验 HMAC-SHA256 -> 记录 `nonce` 放行或返回错误码
 - 错误码: `auth_key_missing`(NVS 未灌装密钥)、`auth_missing`(缺少 `ts`/`nonce`/`sig`)、`auth_expired`(超出时间窗)、`auth_replay`(`nonce` 重放)、`auth_invalid_sig`(签名格式或 HMAC 校验失败)
 
-### 模块: `app_main` (双通道遥测、批量补传、指令鉴权与 OTA 自检)
-- Owner: `main/app_main.c`（`s_live_queue` 深度 1 覆写、`s_history_queue` 深度 16 FIFO、`s_cmd_queue` 深度 4 / 384B；Core 0 `mqtt_live_task` + `mqtt_upload_task`）
-- States: 每次采样生成同源 `(boot_id, seq)` 与传感器质量掩码 `"q"`：实时通道经 `mqtt_live_task` 非阻塞 QoS0 发往 `CONFIG_GATEWAY_MQTT_LIVE_TOPIC`；历史通道在断网或 `edge_cache_has_data()` 为真时经 `edge_cache_push_record()` 入 Flash 队尾；补传时按 `CONFIG_GATEWAY_HISTORY_BATCH_SIZE`（默认 `1` 保持单对象 JSON，`>1` 打包 JSON 数组）单次 QoS1 发布，仅在 PUBACK 后执行 `edge_cache_ack_n()`（v2 兼容期走 `edge_cache_peek()`/`edge_cache_ack()`）。上电若为 `PENDING_VERIFY`，由 `check_ota_self_test()` 监控三核心任务心跳 + Wi-Fi + MQTT 连接 + Broker ACK（`net_mqtt_has_broker_ack()`）全部通过后确认有效。
-- 并发/防重/取消/幂等: `sensor_poll_task` 按绝对唤醒时刻推进采样节拍（`<= 500ms` 分片喂狗并响应 `s_poll_interval_ms` 动态调小），非阻塞写 `s_live_queue`（覆写）与 `s_history_queue`（队满丢弃并记 `GW_LOG_WARN` + 累加 `s_cache_drop_cnt`）；在线直发失败回退 `edge_cache_push()` 失败时记 `GW_LOG_ERROR` 并累加 `s_cache_drop_cnt`；`on_mqtt_cmd` 回调非阻塞 `xQueueSend(..., 0)` 解耦；`handle_single_command` 先经 `cmd_auth_verify()` 鉴权再分发；三任务均接入 TWDT(20s) 分片喂狗；`s_ota_self_test_done` 保证自检确认/超时回滚单次执行。
-- 恢复: 非法 JSON / 鉴权失败 / 未知 `cmd` / 参数越界不崩溃，回传 `{"ok":false,"err":"..."}` 并写脱敏 `syslog`；`reboot`/`rollback` 先同步发回执再延迟 500ms 并 `edge_syslog_flush(1000)` 后重启/回滚；自检超 `CONFIG_GATEWAY_OTA_SELF_TEST_TIMEOUT_S` 未通过触发回滚重启。
+### 模块: `app_main` (双通道遥测、批量补传、指令鉴权、OTA 自检与运行时诊断)
+- Owner: `main/app_main.c`（`s_live_queue` 深度 1 覆写、`s_history_queue` 深度 16 FIFO、`s_cmd_queue` 深度 4 / 384B；Core 0 `mqtt_live_task` + `mqtt_upload_task`；复位原因与任务句柄诊断）
+- States: 每次采样生成同源 `(boot_id, seq)` 与传感器质量掩码 `"q"`：实时通道经 `mqtt_live_task` 非阻塞 QoS0 发往 `CONFIG_GATEWAY_MQTT_LIVE_TOPIC`；历史通道在断网或 `edge_cache_has_data()` 为真时经 `edge_cache_push_record()` 入 Flash 队尾；补传时按 `CONFIG_GATEWAY_HISTORY_BATCH_SIZE`（默认 `1` 保持单对象 JSON，`>1` 打包 JSON 数组）单次 QoS1 发布，仅在 PUBACK 后执行 `edge_cache_ack_n()`（v2 兼容期走 `edge_cache_peek()`/`edge_cache_ack()`）。上电记录 `esp_reset_reason()` 至 `syslog` 并探测 `coredump` 分区；若为 `PENDING_VERIFY`，由 `check_ota_self_test()` 监控三核心任务心跳 + Wi-Fi + MQTT 连接 + Broker ACK（`net_mqtt_has_broker_ack()`）全部通过后确认有效。
+- 并发/防重/取消/幂等: `sensor_poll_task` 按绝对唤醒时刻推进采样节拍（`<= 500ms` 分片喂狗并响应 `s_poll_interval_ms` 动态调小），非阻塞写 `s_live_queue`（覆写）与 `s_history_queue`（队满丢弃并记 `GW_LOG_WARN` + 累加 `s_cache_drop_cnt`）；在线直发失败回退 `edge_cache_push()` 失败时记 `GW_LOG_ERROR` 并累加 `s_cache_drop_cnt`；`on_mqtt_cmd` 回调非阻塞 `xQueueSend(..., 0)` 解耦；`handle_single_command` 先经 `cmd_auth_verify()` 鉴权再分发；`get_status` 向后兼容返回 `reset_reason`、`min_free_heap`、`coredump_part` 与各常驻任务 `stack_hwm`；三任务均接入 TWDT(20s) 分片喂狗；`s_ota_self_test_done` 保证自检确认/超时回滚单次执行。
+- 恢复: 非法 JSON / 鉴权失败 / 未知 `cmd` / 参数越界不崩溃，回传 `{"ok":false,"err":"..."}` 并写脱敏 `syslog`；旧分区表经 OTA 升级缺少 `coredump` 分区时仅告警不崩溃；`reboot`/`rollback` 先同步发回执再延迟 500ms 并 `edge_syslog_flush(1000)` 后重启/回滚；自检超 `CONFIG_GATEWAY_OTA_SELF_TEST_TIMEOUT_S` 未通过触发回滚重启。
 - 跃迁: `MQTT_EVENT_DATA` -> `s_cmd_queue` -> `cmd_auth_verify` -> `handle_single_command` -> `publish_cmd_ack(CONFIG_GATEWAY_MQTT_ACK_TOPIC)`；`ota` 异步完成后经 `on_ota_done` 上报 `cmd:"ota_result"`。
 - 错误码: JSON 回执 `err` 字段：`invalid_json`、`auth_key_missing`、`auth_missing`、`auth_expired`、`auth_replay`、`auth_invalid_sig`、`missing_cmd`、`interval_out_of_range`、`invalid_relay_state`、`unknown_cmd`、`nvs_save_failed`、`missing_url`、`invalid_url`、`pending_verify`、`ota_busy`、`ota_start_failed`、`same_version`、`downgrade_rejected`、`no_rollback_partition` 或 Modbus/OTA `esp_err_to_name()`
+
+### 模块: `gateway_ui` (LVGL 脏检查按需重绘、GPIO 边沿中断消抖与 10s 息屏)
+- Owner: `components/gateway_ui/gateway_ui.c`（Core 1 `esp_lvgl_port` 任务 + `ui_ctrl` 任务 + `s_state_mutex` + 脏检查渲染缓存 `s_main_cache`/`s_syslog_cache`）
+- States: 屏幕态 `AWAKE`(`UI_PAGE_MAIN` / `UI_PAGE_SYSLOG`) `SLEEPING`(黑屏 + 背光关 + 面板显示关)
+- 并发/防重/取消/幂等: 4 颗物理按键（`NET=4, PAGE=5, UP=6, DN=7`）配置 `GPIO_INTR_NEGEDGE`，`IRAM_ATTR` ISR 仅做 `xTaskNotifyFromISR` 位掩码通知（零阻塞/零 Flash 操作）；`ui_ctrl` 以 `xTaskNotifyWait(100ms)` 事件驱动并实施 40ms 软件消抖窗口；主屏与日志屏仅在对应字段实际变化时调用 `lv_label_set_text`/`lv_bar_set_value`；所有 LVGL API 调用均受 `lvgl_port_lock` 保护。
+- 恢复: 开启 `CONFIG_GATEWAY_LCD_DOUBLE_BUFFER` 时先检查内部 DMA RAM 最大连续空闲块，不足则告警并自动降级为单缓冲（守住无 PSRAM 场景不崩溃）；息屏后任意按键立即唤醒并恢复原页面；超过 `CONFIG_GATEWAY_SCREEN_SLEEP_SEC` 无操作自动息屏。
+- 跃迁: `AWAKE(MAIN)` + `PAGE` -> `AWAKE(SYSLOG)`；`AWAKE` + 空闲超时 -> `SLEEPING`；`SLEEPING` + 任意按键/`gateway_ui_wake()` -> `AWAKE`
+- 错误码: `ESP_ERR_NO_MEM`(创建状态互斥锁失败)；`ESP_FAIL`(`lvgl_port_add_disp` 失败)
 
 ### 模块: `edge_config` (NVS 参数与 `boot_id` 持久化)
 - Owner: `components/edge_storage/edge_storage.c`（配置命名空间 `"gw_cfg"` 受独立 `s_cfg_mutex` 保护，与 `s_flash_mutex` 解耦；启动计数命名空间 `"gw_sys"` 存 `boot_id`）

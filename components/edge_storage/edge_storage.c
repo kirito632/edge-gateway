@@ -1395,3 +1395,15 @@ esp_err_t edge_config_reset(gateway_config_t *out_defaults)
     xSemaphoreGive(s_cfg_mutex);
     return err;
 }
+
+uint32_t edge_syslog_get_task_stack_hwm_bytes(void)
+{
+#ifdef ESP_PLATFORM
+    if (!s_log_task) {
+        return 0;
+    }
+    return (uint32_t)(uxTaskGetStackHighWaterMark(s_log_task) * sizeof(StackType_t));
+#else
+    return 0;
+#endif
+}

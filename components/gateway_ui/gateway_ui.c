@@ -4,6 +4,8 @@
 
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
+#include "esp_attr.h"
+#include "esp_heap_caps.h"
 #include "esp_lcd_ili9341.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
@@ -21,26 +23,68 @@
 
 static const char *TAG = "gateway_ui";
 
-#define LCD_HOST           SPI2_HOST
-#define LCD_H_RES          240
-#define LCD_V_RES          320
-#define LCD_PIXEL_CLOCK_HZ (20 * 1000 * 1000)
-#define LCD_DRAW_BUF_LINES 40
-#define SYSLOG_PAGE_ROWS   6
+#define LCD_HOST               SPI2_HOST
+#define LCD_H_RES              240
+#define LCD_V_RES              320
+#define LCD_PIXEL_CLOCK_HZ     (CONFIG_GATEWAY_LCD_PIXEL_CLOCK_MHZ * 1000 * 1000)
+#define LCD_DRAW_BUF_LINES     40
+#define SYSLOG_PAGE_ROWS       6
+#define BTN_DEBOUNCE_US        40000LL
+
+#define BTN_BIT_NET            (1U << 0)
+#define BTN_BIT_PAGE           (1U << 1)
+#define BTN_BIT_UP             (1U << 2)
+#define BTN_BIT_DOWN           (1U << 3)
 
 typedef enum {
     UI_PAGE_MAIN = 0,
     UI_PAGE_SYSLOG = 1,
 } ui_page_t;
 
+typedef enum {
+    NET_BADGE_INIT = 0,
+    NET_BADGE_SIM_OFF,
+    NET_BADGE_MQTT_ON,
+    NET_BADGE_MQTT_WAIT,
+    NET_BADGE_WIFI_WAIT,
+} net_badge_state_t;
+
+typedef struct {
+    bool              initialized;
+    net_badge_state_t badge;
+    char              temp_str[24];
+    int32_t           temp_bar;
+    char              humi_str[24];
+    int32_t           humi_bar;
+    char              light_str[24];
+    int32_t           light_bar;
+    char              cache_str[48];
+    bool              cache_warn;
+    char              ip_sleep_str[48];
+} main_render_cache_t;
+
+typedef struct {
+    bool   initialized;
+    char   range_str[32];
+    char   tag_str[SYSLOG_PAGE_ROWS][32];
+    int    tag_lvl[SYSLOG_PAGE_ROWS];
+    char   msg_str[SYSLOG_PAGE_ROWS][56];
+    char   footer_str[48];
+} syslog_render_cache_t;
+
 /* Hardware handles */
 static esp_lcd_panel_io_handle_t s_io_handle    = NULL;
 static esp_lcd_panel_handle_t    s_panel_handle = NULL;
 static lv_display_t             *s_lvgl_disp    = NULL;
+static TaskHandle_t              s_ui_ctrl_task = NULL;
 
 /* State synchronization */
 static SemaphoreHandle_t  s_state_mutex = NULL;
 static gateway_ui_state_t s_state       = {0};
+
+/* Dirty-check render caches (accessed only under lvgl_port_lock) */
+static main_render_cache_t   s_main_cache   = {0};
+static syslog_render_cache_t s_syslog_cache = {0};
 
 /* UI page & sleep state */
 static ui_page_t s_active_page      = UI_PAGE_MAIN;
@@ -298,58 +342,105 @@ static void refresh_main_screen_locked(void)
     xSemaphoreGive(s_state_mutex);
 
     char buf[64];
+    bool force = !s_main_cache.initialized;
 
-    /* Network Badge */
+    /* Network Badge (dirty-checked) */
+    net_badge_state_t badge;
+    const char *badge_text;
+    lv_color_t  badge_col;
     if (snap.sim_offline) {
-        lv_label_set_text(s_lbl_net_badge, "SIM OFF");
-        lv_obj_set_style_bg_color(s_lbl_net_badge, COL_RED, 0);
+        badge      = NET_BADGE_SIM_OFF;
+        badge_text = "SIM OFF";
+        badge_col  = COL_RED;
     } else if (snap.mqtt_connected) {
-        lv_label_set_text(s_lbl_net_badge, "MQTT ON");
-        lv_obj_set_style_bg_color(s_lbl_net_badge, COL_GREEN, 0);
+        badge      = NET_BADGE_MQTT_ON;
+        badge_text = "MQTT ON";
+        badge_col  = COL_GREEN;
     } else if (snap.wifi_connected) {
-        lv_label_set_text(s_lbl_net_badge, "MQTT...");
-        lv_obj_set_style_bg_color(s_lbl_net_badge, COL_AMBER, 0);
+        badge      = NET_BADGE_MQTT_WAIT;
+        badge_text = "MQTT...";
+        badge_col  = COL_AMBER;
     } else {
-        lv_label_set_text(s_lbl_net_badge, "WIFI...");
-        lv_obj_set_style_bg_color(s_lbl_net_badge, COL_RED, 0);
+        badge      = NET_BADGE_WIFI_WAIT;
+        badge_text = "WIFI...";
+        badge_col  = COL_RED;
+    }
+    if (force || badge != s_main_cache.badge) {
+        lv_label_set_text(s_lbl_net_badge, badge_text);
+        lv_obj_set_style_bg_color(s_lbl_net_badge, badge_col, 0);
+        s_main_cache.badge = badge;
     }
 
-    /* Telemetry Values & Bars */
+    /* Telemetry Values & Bars (dirty-checked) */
     snprintf(buf, sizeof(buf), "%.1f C", snap.telemetry.temperature);
-    lv_label_set_text(s_lbl_temp_val, buf);
+    if (force || strcmp(buf, s_main_cache.temp_str) != 0) {
+        lv_label_set_text(s_lbl_temp_val, buf);
+        strncpy(s_main_cache.temp_str, buf, sizeof(s_main_cache.temp_str) - 1);
+        s_main_cache.temp_str[sizeof(s_main_cache.temp_str) - 1] = '\0';
+    }
     int32_t t_val = (int32_t)snap.telemetry.temperature;
     if (t_val < 0) t_val = 0;
     if (t_val > 50) t_val = 50;
-    lv_bar_set_value(s_bar_temp, t_val, LV_ANIM_OFF);
+    if (force || t_val != s_main_cache.temp_bar) {
+        lv_bar_set_value(s_bar_temp, t_val, LV_ANIM_OFF);
+        s_main_cache.temp_bar = t_val;
+    }
 
     snprintf(buf, sizeof(buf), "%.1f %%", snap.telemetry.humidity);
-    lv_label_set_text(s_lbl_humi_val, buf);
+    if (force || strcmp(buf, s_main_cache.humi_str) != 0) {
+        lv_label_set_text(s_lbl_humi_val, buf);
+        strncpy(s_main_cache.humi_str, buf, sizeof(s_main_cache.humi_str) - 1);
+        s_main_cache.humi_str[sizeof(s_main_cache.humi_str) - 1] = '\0';
+    }
     int32_t h_val = (int32_t)snap.telemetry.humidity;
     if (h_val < 0) h_val = 0;
     if (h_val > 100) h_val = 100;
-    lv_bar_set_value(s_bar_humi, h_val, LV_ANIM_OFF);
+    if (force || h_val != s_main_cache.humi_bar) {
+        lv_bar_set_value(s_bar_humi, h_val, LV_ANIM_OFF);
+        s_main_cache.humi_bar = h_val;
+    }
 
     snprintf(buf, sizeof(buf), "%.0f lx", snap.telemetry.light_lux);
-    lv_label_set_text(s_lbl_light_val, buf);
+    if (force || strcmp(buf, s_main_cache.light_str) != 0) {
+        lv_label_set_text(s_lbl_light_val, buf);
+        strncpy(s_main_cache.light_str, buf, sizeof(s_main_cache.light_str) - 1);
+        s_main_cache.light_str[sizeof(s_main_cache.light_str) - 1] = '\0';
+    }
     int32_t l_val = (int32_t)snap.telemetry.light_lux;
     if (l_val < 0) l_val = 0;
     if (l_val > 1000) l_val = 1000;
-    lv_bar_set_value(s_bar_light, l_val, LV_ANIM_OFF);
+    if (force || l_val != s_main_cache.light_bar) {
+        lv_bar_set_value(s_bar_light, l_val, LV_ANIM_OFF);
+        s_main_cache.light_bar = l_val;
+    }
 
-    /* Flash Cache & Publish Count */
+    /* Flash Cache & Publish Count (dirty-checked) */
     snprintf(buf, sizeof(buf), "Cache:%lu  Pub:%lu  BF:%lu",
              (unsigned long)snap.cache_pending,
              (unsigned long)snap.mqtt_pub_cnt,
              (unsigned long)snap.cache_drained);
-    lv_label_set_text(s_lbl_cache, buf);
-    lv_obj_set_style_text_color(s_lbl_cache,
-                                (snap.cache_pending > 0) ? COL_AMBER : COL_GREEN, 0);
+    if (force || strcmp(buf, s_main_cache.cache_str) != 0) {
+        lv_label_set_text(s_lbl_cache, buf);
+        strncpy(s_main_cache.cache_str, buf, sizeof(s_main_cache.cache_str) - 1);
+        s_main_cache.cache_str[sizeof(s_main_cache.cache_str) - 1] = '\0';
+    }
+    bool cache_warn = (snap.cache_pending > 0);
+    if (force || cache_warn != s_main_cache.cache_warn) {
+        lv_obj_set_style_text_color(s_lbl_cache, cache_warn ? COL_AMBER : COL_GREEN, 0);
+        s_main_cache.cache_warn = cache_warn;
+    }
 
-    /* IP + Idle Sleep Countdown */
+    /* IP + Idle Sleep Countdown (dirty-checked) */
     char ip_str[20];
     net_mqtt_get_ip_str(ip_str, sizeof(ip_str));
     snprintf(buf, sizeof(buf), "IP:%s  Sleep:%ds", ip_str, get_sleep_remain_sec());
-    lv_label_set_text(s_lbl_ip_sleep, buf);
+    if (force || strcmp(buf, s_main_cache.ip_sleep_str) != 0) {
+        lv_label_set_text(s_lbl_ip_sleep, buf);
+        strncpy(s_main_cache.ip_sleep_str, buf, sizeof(s_main_cache.ip_sleep_str) - 1);
+        s_main_cache.ip_sleep_str[sizeof(s_main_cache.ip_sleep_str) - 1] = '\0';
+    }
+
+    s_main_cache.initialized = true;
 }
 
 static void refresh_syslog_screen_locked(void)
@@ -363,6 +454,7 @@ static void refresh_syslog_screen_locked(void)
 
     edge_syslog_record_t recs[SYSLOG_PAGE_ROWS];
     size_t count = edge_syslog_read_reverse(s_syslog_offset, recs, SYSLOG_PAGE_ROWS);
+    bool force = !s_syslog_cache.initialized;
 
     char buf[64];
     if (count > 0) {
@@ -373,12 +465,17 @@ static void refresh_syslog_screen_locked(void)
     } else {
         snprintf(buf, sizeof(buf), "0 / %lu", (unsigned long)total);
     }
-    lv_label_set_text(s_lbl_log_range, buf);
+    if (force || strcmp(buf, s_syslog_cache.range_str) != 0) {
+        lv_label_set_text(s_lbl_log_range, buf);
+        strncpy(s_syslog_cache.range_str, buf, sizeof(s_syslog_cache.range_str) - 1);
+        s_syslog_cache.range_str[sizeof(s_syslog_cache.range_str) - 1] = '\0';
+    }
 
     for (int i = 0; i < SYSLOG_PAGE_ROWS; i++) {
         if ((size_t)i < count) {
             const char *lvl_str = "INFO";
             lv_color_t  lvl_col = COL_GREEN;
+            int         lvl_id  = (int)recs[i].level;
             if (recs[i].level == GW_LOG_WARN) {
                 lvl_str = "WARN";
                 lvl_col = COL_AMBER;
@@ -394,17 +491,41 @@ static void refresh_syslog_screen_locked(void)
 
             snprintf(buf, sizeof(buf), "[%s]  %02lu:%02lu.%lu",
                      lvl_str, (unsigned long)min, (unsigned long)rem, (unsigned long)dsec);
-            lv_label_set_text(s_lbl_log_tags[i], buf);
-            lv_obj_set_style_text_color(s_lbl_log_tags[i], lvl_col, 0);
-            lv_label_set_text(s_lbl_log_rows[i], recs[i].msg);
+            if (force || strcmp(buf, s_syslog_cache.tag_str[i]) != 0) {
+                lv_label_set_text(s_lbl_log_tags[i], buf);
+                strncpy(s_syslog_cache.tag_str[i], buf, sizeof(s_syslog_cache.tag_str[i]) - 1);
+                s_syslog_cache.tag_str[i][sizeof(s_syslog_cache.tag_str[i]) - 1] = '\0';
+            }
+            if (force || lvl_id != s_syslog_cache.tag_lvl[i]) {
+                lv_obj_set_style_text_color(s_lbl_log_tags[i], lvl_col, 0);
+                s_syslog_cache.tag_lvl[i] = lvl_id;
+            }
+            if (force || strcmp(recs[i].msg, s_syslog_cache.msg_str[i]) != 0) {
+                lv_label_set_text(s_lbl_log_rows[i], recs[i].msg);
+                strncpy(s_syslog_cache.msg_str[i], recs[i].msg, sizeof(s_syslog_cache.msg_str[i]) - 1);
+                s_syslog_cache.msg_str[i][sizeof(s_syslog_cache.msg_str[i]) - 1] = '\0';
+            }
         } else {
-            lv_label_set_text(s_lbl_log_tags[i], "");
-            lv_label_set_text(s_lbl_log_rows[i], "");
+            if (force || s_syslog_cache.tag_str[i][0] != '\0') {
+                lv_label_set_text(s_lbl_log_tags[i], "");
+                s_syslog_cache.tag_str[i][0] = '\0';
+                s_syslog_cache.tag_lvl[i] = -1;
+            }
+            if (force || s_syslog_cache.msg_str[i][0] != '\0') {
+                lv_label_set_text(s_lbl_log_rows[i], "");
+                s_syslog_cache.msg_str[i][0] = '\0';
+            }
         }
     }
 
     snprintf(buf, sizeof(buf), "[P]Main [U/D]Scroll  Sleep:%ds", get_sleep_remain_sec());
-    lv_label_set_text(s_lbl_log_footer, buf);
+    if (force || strcmp(buf, s_syslog_cache.footer_str) != 0) {
+        lv_label_set_text(s_lbl_log_footer, buf);
+        strncpy(s_syslog_cache.footer_str, buf, sizeof(s_syslog_cache.footer_str) - 1);
+        s_syslog_cache.footer_str[sizeof(s_syslog_cache.footer_str) - 1] = '\0';
+    }
+
+    s_syslog_cache.initialized = true;
 }
 
 static void enter_screen_sleep(void)
@@ -463,6 +584,27 @@ void gateway_ui_update_state(const gateway_ui_state_t *state)
     xSemaphoreGive(s_state_mutex);
 }
 
+uint32_t gateway_ui_get_ctrl_stack_hwm_bytes(void)
+{
+    if (!s_ui_ctrl_task) {
+        return 0;
+    }
+    return (uint32_t)(uxTaskGetStackHighWaterMark(s_ui_ctrl_task) * sizeof(StackType_t));
+}
+
+static void IRAM_ATTR btn_isr_handler(void *arg)
+{
+    uint32_t bit = (uint32_t)(uintptr_t)arg;
+    TaskHandle_t task = s_ui_ctrl_task;
+    if (task != NULL) {
+        BaseType_t hpw = pdFALSE;
+        xTaskNotifyFromISR(task, bit, eSetBits, &hpw);
+        if (hpw == pdTRUE) {
+            portYIELD_FROM_ISR();
+        }
+    }
+}
+
 static void init_input_gpios(void)
 {
     uint64_t mask = 0;
@@ -485,27 +627,64 @@ static void init_input_gpios(void)
             .mode         = GPIO_MODE_INPUT,
             .pull_up_en   = GPIO_PULLUP_ENABLE,
             .pull_down_en = GPIO_PULLDOWN_DISABLE,
-            .intr_type    = GPIO_INTR_DISABLE,
+            .intr_type    = GPIO_INTR_NEGEDGE,
         };
         ESP_ERROR_CHECK(gpio_config(&io_cfg));
+
+        esp_err_t isr_err = gpio_install_isr_service(0);
+        if (isr_err != ESP_OK && isr_err != ESP_ERR_INVALID_STATE) {
+            ESP_ERROR_CHECK(isr_err);
+        }
+
+#if CONFIG_GATEWAY_SIM_OFFLINE_SW_PIN >= 0
+        ESP_ERROR_CHECK(gpio_isr_handler_add(CONFIG_GATEWAY_SIM_OFFLINE_SW_PIN,
+                                             btn_isr_handler,
+                                             (void *)(uintptr_t)BTN_BIT_NET));
+#endif
+#if CONFIG_GATEWAY_BTN_PAGE_PIN >= 0
+        ESP_ERROR_CHECK(gpio_isr_handler_add(CONFIG_GATEWAY_BTN_PAGE_PIN,
+                                             btn_isr_handler,
+                                             (void *)(uintptr_t)BTN_BIT_PAGE));
+#endif
+#if CONFIG_GATEWAY_BTN_UP_PIN >= 0
+        ESP_ERROR_CHECK(gpio_isr_handler_add(CONFIG_GATEWAY_BTN_UP_PIN,
+                                             btn_isr_handler,
+                                             (void *)(uintptr_t)BTN_BIT_UP));
+#endif
+#if CONFIG_GATEWAY_BTN_DOWN_PIN >= 0
+        ESP_ERROR_CHECK(gpio_isr_handler_add(CONFIG_GATEWAY_BTN_DOWN_PIN,
+                                             btn_isr_handler,
+                                             (void *)(uintptr_t)BTN_BIT_DOWN));
+#endif
     }
+}
+
+static bool debounce_accept(int64_t now_us, int64_t *last_trigger_us)
+{
+    if (*last_trigger_us != 0 && (now_us - *last_trigger_us) < BTN_DEBOUNCE_US) {
+        return false;
+    }
+    *last_trigger_us = now_us;
+    return true;
 }
 
 static void ui_ctrl_task(void *arg)
 {
-    int prev_net  = 1;
-    int prev_page = 1;
-    int prev_up   = 1;
-    int prev_down = 1;
+    (void)arg;
+    int64_t last_net_us     = 0;
+    int64_t last_page_us    = 0;
+    int64_t last_up_us      = 0;
+    int64_t last_down_us    = 0;
     int64_t last_refresh_us = 0;
 
     while (1) {
+        uint32_t notify_bits = 0;
+        (void)xTaskNotifyWait(0, 0xFFFFFFFFU, &notify_bits, pdMS_TO_TICKS(100));
         int64_t now_us = esp_timer_get_time();
 
-        /* 1. Check Pushbutton: NET OFF/ON (toggle simulated offline/online) */
+        /* 1. Pushbutton: NET OFF/ON (toggle simulated offline/online) */
 #if CONFIG_GATEWAY_SIM_OFFLINE_SW_PIN >= 0
-        int btn_net = gpio_get_level(CONFIG_GATEWAY_SIM_OFFLINE_SW_PIN);
-        if (prev_net == 1 && btn_net == 0) {
+        if ((notify_bits & BTN_BIT_NET) && debounce_accept(now_us, &last_net_us)) {
             wake_screen();
             bool next_offline = !net_mqtt_is_sim_offline();
             net_mqtt_set_sim_offline(next_offline);
@@ -518,13 +697,11 @@ static void ui_ctrl_task(void *arg)
                 lvgl_port_unlock();
             }
         }
-        prev_net = btn_net;
 #endif
 
-        /* 2. Check Pushbutton: PAGE / WAKE */
+        /* 2. Pushbutton: PAGE / WAKE */
 #if CONFIG_GATEWAY_BTN_PAGE_PIN >= 0
-        int btn_page = gpio_get_level(CONFIG_GATEWAY_BTN_PAGE_PIN);
-        if (prev_page == 1 && btn_page == 0) {
+        if ((notify_bits & BTN_BIT_PAGE) && debounce_accept(now_us, &last_page_us)) {
             if (s_screen_sleeping) {
                 wake_screen();
             } else {
@@ -547,13 +724,11 @@ static void ui_ctrl_task(void *arg)
                          (s_active_page == UI_PAGE_MAIN) ? "MAIN" : "SYSLOG");
             }
         }
-        prev_page = btn_page;
 #endif
 
-        /* 3. Check Pushbutton: LOG UP (toward newer entries) */
+        /* 3. Pushbutton: LOG UP (toward newer entries) */
 #if CONFIG_GATEWAY_BTN_UP_PIN >= 0
-        int btn_up = gpio_get_level(CONFIG_GATEWAY_BTN_UP_PIN);
-        if (prev_up == 1 && btn_up == 0) {
+        if ((notify_bits & BTN_BIT_UP) && debounce_accept(now_us, &last_up_us)) {
             if (s_screen_sleeping) {
                 wake_screen();
             } else {
@@ -571,13 +746,11 @@ static void ui_ctrl_task(void *arg)
                 }
             }
         }
-        prev_up = btn_up;
 #endif
 
-        /* 4. Check Pushbutton: LOG DOWN (toward older entries) */
+        /* 4. Pushbutton: LOG DOWN (toward older entries) */
 #if CONFIG_GATEWAY_BTN_DOWN_PIN >= 0
-        int btn_down = gpio_get_level(CONFIG_GATEWAY_BTN_DOWN_PIN);
-        if (prev_down == 1 && btn_down == 0) {
+        if ((notify_bits & BTN_BIT_DOWN) && debounce_accept(now_us, &last_down_us)) {
             if (s_screen_sleeping) {
                 wake_screen();
             } else {
@@ -598,16 +771,15 @@ static void ui_ctrl_task(void *arg)
                 }
             }
         }
-        prev_down = btn_down;
 #endif
 
-        /* 5. Check 10-second Idle Screen Sleep Timeout */
+        /* 5. Check Idle Screen Sleep Timeout */
         if (!s_screen_sleeping &&
             (now_us - s_last_activity_us) >= ((int64_t)CONFIG_GATEWAY_SCREEN_SLEEP_SEC * 1000000LL)) {
             enter_screen_sleep();
         }
 
-        /* 6. Periodic UI Data Refresh (every 500ms while awake) */
+        /* 6. Periodic Dirty-Checked UI Data Refresh (every 500ms while awake) */
         if (!s_screen_sleeping && (now_us - last_refresh_us) >= 500000LL) {
             last_refresh_us = now_us;
             if (lvgl_port_lock(100)) {
@@ -619,8 +791,6 @@ static void ui_ctrl_task(void *arg)
                 lvgl_port_unlock();
             }
         }
-
-        vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
 
@@ -676,7 +846,22 @@ esp_err_t gateway_ui_init(void)
     ESP_ERROR_CHECK(esp_lcd_panel_mirror(s_panel_handle, true, false));
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(s_panel_handle, true));
 
-    /* 5. Initialize esp_lvgl_port */
+    /* 5. Initialize esp_lvgl_port (safe DMA fallback for double buffering) */
+    bool use_double_buf = false;
+#ifdef CONFIG_GATEWAY_LCD_DOUBLE_BUFFER
+    {
+        const size_t single_buf_bytes = LCD_H_RES * LCD_DRAW_BUF_LINES * sizeof(uint16_t);
+        const size_t min_dma_bytes    = (2U * single_buf_bytes) + 16384U;
+        size_t largest_dma = heap_caps_get_largest_free_block(MALLOC_CAP_DMA);
+        if (largest_dma >= min_dma_bytes) {
+            use_double_buf = true;
+        } else {
+            ESP_LOGW(TAG, "DMA RAM too low for double buffer (largest=%u, need=%u) -> fallback single",
+                     (unsigned)largest_dma, (unsigned)min_dma_bytes);
+        }
+    }
+#endif
+
     lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
     lvgl_cfg.task_priority = 3;
     lvgl_cfg.task_stack    = 8192;
@@ -687,7 +872,7 @@ esp_err_t gateway_ui_init(void)
         .io_handle     = s_io_handle,
         .panel_handle  = s_panel_handle,
         .buffer_size   = LCD_H_RES * LCD_DRAW_BUF_LINES,
-        .double_buffer = false,
+        .double_buffer = use_double_buf,
         .hres          = LCD_H_RES,
         .vres          = LCD_V_RES,
         .monochrome    = false,
@@ -717,13 +902,15 @@ esp_err_t gateway_ui_init(void)
         lvgl_port_unlock();
     }
 
-    /* 7. Init GPIOs & UI Control Task */
-    init_input_gpios();
+    /* 7. Start UI Control Task before arming GPIO edge interrupts */
     s_last_activity_us = esp_timer_get_time();
+    xTaskCreatePinnedToCore(ui_ctrl_task, "ui_ctrl", 4096, NULL, 3, &s_ui_ctrl_task, 1);
+    init_input_gpios();
 
-    xTaskCreatePinnedToCore(ui_ctrl_task, "ui_ctrl", 4096, NULL, 3, NULL, 1);
-
-    ESP_LOGI(TAG, "ILI9341 LVGL UI initialized (240x320, sleep=%ds)", CONFIG_GATEWAY_SCREEN_SLEEP_SEC);
+    ESP_LOGI(TAG, "ILI9341 LVGL UI ready (240x320, pclk=%dMHz, dbl_buf=%d, sleep=%ds)",
+             CONFIG_GATEWAY_LCD_PIXEL_CLOCK_MHZ,
+             use_double_buf ? 1 : 0,
+             CONFIG_GATEWAY_SCREEN_SLEEP_SEC);
     edge_syslog_write(GW_LOG_INFO, "LVGL ILI9341 ready");
     return ESP_OK;
 }

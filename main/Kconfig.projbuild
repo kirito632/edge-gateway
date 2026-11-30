@@ -156,6 +156,21 @@ menu "Edge Gateway Configuration"
             help
                 Turn off screen automatically after this many seconds of button inactivity.
 
+        config GATEWAY_LCD_PIXEL_CLOCK_MHZ
+            int "ILI9341 SPI Pixel Clock (MHz)"
+            default 20
+            range 10 40
+            help
+                SPI pixel clock frequency in MHz for the ILI9341 display panel.
+
+        config GATEWAY_LCD_DOUBLE_BUFFER
+            bool "Enable LVGL Double Framebuffer (falls back to single if DMA RAM is low)"
+            default n
+            help
+                Allocate two LVGL partial draw buffers in DMA-capable internal RAM to overlap
+                rendering and SPI DMA transfers. Automatically falls back to single buffering
+                when contiguous internal DMA RAM is insufficient.
+
     endmenu
 
     menu "OTA Upgrade & Rollback Configuration"

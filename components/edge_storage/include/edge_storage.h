@@ -158,6 +158,11 @@ esp_err_t edge_syslog_flush(uint32_t timeout_ms);
 uint32_t edge_syslog_drop_count(void);
 
 /**
+ * @brief Return remaining stack high-water mark (in bytes) of the async syslog writer task, or 0 if not running.
+ */
+uint32_t edge_syslog_get_task_stack_hwm_bytes(void);
+
+/**
  * @brief Return total valid log entries currently stored in the syslog Flash partition.
  */
 uint32_t edge_syslog_count(void);

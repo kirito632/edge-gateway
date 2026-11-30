@@ -166,8 +166,8 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + 双配置 `idf.py build` 零新增警告
     - Hardware/Sim Gate: Wokwi / MQTTX 完成签名指令验证、OTA 升级自检确认与断网超时自动回滚演练
 
-- [ ] 6. LVGL 按需重绘优化与现场崩溃可观测性 (`M6`: `G6`)
-  - [ ] 6.1 实现 LVGL 控件脏检查按需刷新与 GPIO 按键中断消抖 ([design.md §2.6](design.md))
+- [x] 6. LVGL 按需重绘优化与现场崩溃可观测性 (`M6`: `G6`)
+  - [x] 6.1 实现 LVGL 控件脏检查按需刷新与 GPIO 按键中断消抖 ([design.md §2.6](design.md))
     - Meta: `Track: R | Redlines: #5, #6 | Verify: full | Depends on: 2.3`
     - Files: `components/gateway_ui/gateway_ui.c`, `main/Kconfig.projbuild` (sync: `sdkconfig.defaults`)
     - Spec:
@@ -177,7 +177,7 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: 在 6.3 Checkpoint 验证 Wokwi ILI9341 显示、四键消抖响应及 10s 息屏唤醒
 
-  - [ ] 6.2 追加 Flash `coredump` 分区并扩展运行时栈/堆水位与复位原因诊断 ([design.md §2.6, §4](design.md))
+  - [x] 6.2 追加 Flash `coredump` 分区并扩展运行时栈/堆水位与复位原因诊断 ([design.md §2.6, §4](design.md))
     - Meta: `Track: R | Redlines: #1, #2, #5 | Verify: full | Depends on: 3.4`
     - Files: `partitions.csv`, `sdkconfig.defaults`, `main/app_main.c` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -186,7 +186,7 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: 在 6.3 Checkpoint 通过 MQTTX 下发 `get_status` 核对新增健康诊断字段与各任务实测栈余量
 
-  - [ ] 6.3 Checkpoint — v1.1 全量回归、性能对比汇总与里程碑收口
+  - [x] 6.3 Checkpoint — v1.1 全量回归、性能对比汇总与里程碑收口
     - Meta: `Track: N | Redlines: none | Verify: full | Depends on: 4.3, 5.3, 6.1, 6.2`
     - Files: none
     - Spec:
