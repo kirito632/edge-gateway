@@ -92,6 +92,14 @@
 - 跃迁: `RS485_READY` + `read/write` -> 持锁事务 -> 正常/异常/超时/CRC错均经 `unlock` 释放 `s_bus_mutex`
 - 错误码: `ESP_ERR_INVALID_ARG`(空指针或寄存器数越界)、`ESP_ERR_TIMEOUT`(获取互斥锁或 UART 读取超时)、`ESP_ERR_INVALID_RESPONSE`(从站异常帧 `func|0x80` 或帧头不匹配)、`ESP_ERR_INVALID_CRC`(CRC16 校验失败)
 
+### 模块: `gateway_ui` (ILI9341 LVGL 双页展示、空闲息屏与按键交互)
+- Owner: `components/gateway_ui/gateway_ui.c`（板级驱动 `ui_bsp.c`、主监控页 `ui_screen_main.c`、Syslog 页 `ui_screen_syslog.c`；通过快照 `gateway_ui_state_t` 与 `gateway_ui_toggle_sim_offline_cb_t` 与网络层完全解耦）
+- States: `AWAKE_MAIN`(主监控页) `AWAKE_SYSLOG`(Syslog 倒序分页) `SLEEP`(10s 无操作黑屏+关背光/显示)
+- 并发/防重/取消/幂等: `s_state_mutex` 保护状态快照与回调指针；GPIO 按键 `IRAM_ATTR` ISR 仅发 `xTaskNotifyFromISR` 轻量通知至 Core 1 `ui_ctrl` 任务并做 40ms 软件消抖；严格保持 `lvgl_port_lock -> s_state_mutex` 锁顺序；`gateway_ui_wake()` 幂等。
+- 恢复: 任意按键中断或 `gateway_ui_wake()` 立即点亮显示与背光并按脏检查缓存恢复当前页；DMA 双缓冲内存不足时自动降级为单缓冲。
+- 跃迁: `AWAKE_MAIN`/`AWAKE_SYSLOG` + 空闲超时 `10s` -> `SLEEP`；`SLEEP` + 任意按键/唤醒 -> 原页唤醒；`AWAKE_MAIN` <-> `AWAKE_SYSLOG`(`PAGE` 键)
+- 错误码: `ESP_ERR_NO_MEM`(`s_state_mutex` 创建失败)、`ESP_FAIL`(`lvgl_port_add_disp` 失败)、`ESP_ERR_INVALID_STATE`(面板未初始化调用 `ui_bsp_panel_disp_on_off`)
+
 ## 登记模板（按需追加）
 
 ```markdown

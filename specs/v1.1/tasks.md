@@ -1,6 +1,6 @@
 # Implementation Plan: esp32-s3-edge-gateway v1.1 (Reliability, Throughput & Security Hardening)
 
-> **Status**: `Active`
+> **Status**: `Completed (Frozen)`
 > **Design & Architecture Notes**: [design.md](design.md)
 > **Predecessor**: [../v1.0/tasks.md](../v1.0/tasks.md)
 

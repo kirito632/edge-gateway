@@ -58,8 +58,8 @@
       - 验证 `components/edge_storage/` 各子文件职责清晰、无反向/循环组件依赖，宿主机全量 C/Python 掉电注入单测与默认/生产双配置固件构建均通过。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + 默认配置与 `sdkconfig.defaults.prod` `idf.py build` 均零新增警告
 
-- [ ] 2. `gateway_ui` 板级驱动、页面视图与网络层解耦 (`M2`: `G2`)
-  - [ ] 2.1 拆分 ILI9341/SPI 板级驱动与 GPIO 按键中断层 (`ui_bsp`) ([design.md §2.2](design.md))
+- [x] 2. `gateway_ui` 板级驱动、页面视图与网络层解耦 (`M2`: `G2`)
+  - [x] 2.1 拆分 ILI9341/SPI 板级驱动与 GPIO 按键中断层 (`ui_bsp`) ([design.md §2.2](design.md))
     - Meta: `Track: R | Redlines: #5, #6 | Verify: full | Depends on: 1.5`
     - Files: `components/gateway_ui/priv_include/ui_internal.h`, `components/gateway_ui/ui_bsp.c`, `components/gateway_ui/gateway_ui.c`, `components/gateway_ui/CMakeLists.txt`
     - Spec:
@@ -67,7 +67,7 @@
       - 严格保持 `diagram.json` 引脚映射（ILI9341 `CS=10, RST=14, DC=9, MOSI=11, SCK=12, LED=8`；按键 `NET=4, PAGE=5, UP=6, DN=7`）、PSRAM 优雅降级及 ISR 仅发轻量通知的不变量（守住不变量 #1, #6）。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
 
-  - [ ] 2.2 拆分主监控页与 Syslog 分页视图 (`ui_screen_main`, `ui_screen_syslog`) ([design.md §2.2](design.md))
+  - [x] 2.2 拆分主监控页与 Syslog 分页视图 (`ui_screen_main`, `ui_screen_syslog`) ([design.md §2.2](design.md))
     - Meta: `Track: R | Redlines: #5 | Verify: full | Depends on: 2.1`
     - Files: `components/gateway_ui/ui_screen_main.c`, `components/gateway_ui/ui_screen_syslog.c`, `components/gateway_ui/priv_include/ui_internal.h`, `components/gateway_ui/gateway_ui.c`, `components/gateway_ui/CMakeLists.txt`
     - Spec:
@@ -75,7 +75,7 @@
       - 完整保留既有 LVGL 脏检查按需重绘行为与锁获取顺序，不改变任何界面元素布局与文案。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
 
-  - [ ] 2.3 引入 UI 状态快照扩展与动作回调，移除 `gateway_ui` 对 `net_mqtt` 的直接依赖 ([design.md §2.2, §3](design.md))
+  - [x] 2.3 引入 UI 状态快照扩展与动作回调，移除 `gateway_ui` 对 `net_mqtt` 的直接依赖 ([design.md §2.2, §3](design.md))
     - Meta: `Track: R | Redlines: #5, #6 | Verify: full | Depends on: 2.2`
     - Files: `components/gateway_ui/include/gateway_ui.h`, `components/gateway_ui/gateway_ui.c`, `components/gateway_ui/ui_screen_main.c`, `components/gateway_ui/CMakeLists.txt`, `main/app_main.c` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -85,7 +85,7 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: 在 2.4 Checkpoint 验证 Wokwi ILI9341 主页 IP 展示、四键切换与 `NET` 断网模拟交互回归
 
-  - [ ] 2.4 Checkpoint — M2 UI 分层与 Wokwi 交互回归收口
+  - [x] 2.4 Checkpoint — M2 UI 分层与 Wokwi 交互回归收口
     - Meta: `Track: N | Redlines: none | Verify: full | Depends on: 2.1, 2.2, 2.3`
     - Files: none
     - Spec:
@@ -93,8 +93,8 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: Wokwi 仿真核对主界面数据/IP 刷新、`[N]` 断网键、`[P]`/`[U]`/`[D]` 日志翻页与 10s 自动息屏唤醒均正常
 
-- [ ] 3. `main/` 应用编排层瘦身与按领域拆分 (`M3`: `G3`)
-  - [ ] 3.1 拆出下行指令路由与回执模块 (`cmd_handler`) ([design.md §2.3](design.md))
+- [x] 3. `main/` 应用编排层瘦身与按领域拆分 (`M3`: `G3`)
+  - [x] 3.1 拆出下行指令路由与回执模块 (`cmd_handler`) ([design.md §2.3](design.md))
     - Meta: `Track: R | Redlines: #5, #6 | Verify: full | Depends on: 2.4`
     - Files: `main/cmd_handler.h`, `main/cmd_handler.c`, `main/app_main.c`, `main/CMakeLists.txt` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -102,7 +102,7 @@
       - 通过显式上下文结构或访问接口读写运行时配置（`poll_interval_ms`、`relay`）及诊断状态，严守既有 MQTT JSON 契约、鉴权逻辑、错误码与回执字段零变化（守住不变量 #4）。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
 
-  - [ ] 3.2 拆出双核遥测采集、实时直发与离线补传服务 (`telemetry_service`) ([design.md §2.3, §4](design.md))
+  - [x] 3.2 拆出双核遥测采集、实时直发与离线补传服务 (`telemetry_service`) ([design.md §2.3, §4](design.md))
     - Meta: `Track: R | Redlines: #5, #6 | Verify: full | Depends on: 3.1`
     - Files: `main/telemetry_service.h`, `main/telemetry_service.c`, `main/app_main.c`, `main/CMakeLists.txt`
     - Spec:
@@ -110,7 +110,7 @@
       - 严格保持双核亲和性、任务优先级与栈大小、绝对采样周期抗漂移、`<= 500ms` 分片喂狗、QoS1 PUBACK 后才 `edge_cache_ack()`/`edge_cache_ack_n()` 等全部运行时不变量（守住不变量 #1, #4）。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
 
-  - [ ] 3.3 拆出双核 OTA 业务自检模块 (`ota_self_test`) 并收敛 `app_main.c` ([design.md §2.3, §4](design.md))
+  - [x] 3.3 拆出双核 OTA 业务自检模块 (`ota_self_test`) 并收敛 `app_main.c` ([design.md §2.3, §4](design.md))
     - Meta: `Track: R | Redlines: #5, #6 | Verify: full | Depends on: 3.2`
     - Files: `main/ota_self_test.h`, `main/ota_self_test.c`, `main/app_main.c`, `main/CMakeLists.txt`
     - Spec:
@@ -119,7 +119,7 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: 在 3.4 Checkpoint 验证双核任务运行、`get_status` 栈水位与 MQTTX 指令/补传全链路回归
 
-  - [ ] 3.4 Checkpoint — M3 应用层瘦身与 v1.2 架构重构全量回归收口
+  - [x] 3.4 Checkpoint — M3 应用层瘦身与 v1.2 架构重构全量回归收口
     - Meta: `Track: N | Redlines: none | Verify: full | Depends on: 3.1, 3.2, 3.3`
     - Files: none
     - Spec:

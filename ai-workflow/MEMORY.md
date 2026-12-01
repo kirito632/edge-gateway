@@ -46,3 +46,4 @@ last_updated: 2026-11-30
 - ⚠️ 修改 `partitions.csv` 或 GPIO 映射属红线，须同步检查 `diagram.json` 与 `edge_storage` 偏移假设 —— `#hardware`
 - ⚠️ Windows 受限沙箱调用 ESP-IDF 工具链会触发 `WinError 623` DLL 重定位，`idf.py build` 需在非受限环境执行 —— `#windows #esp-idf`
 - ⚠️ PowerShell 双引号字符串里的反引号是转义符（`` `a`` = 响铃符、`` `n`` = 换行），写含反引号的 Markdown 必须用编辑工具或单引号/Python —— `#shell #encoding`
+- ⚠️ `wokwi-cli` 位于 `$env:USERPROFILE\.wokwi\bin\wokwi-cli.exe`（已在 User `PATH` 中）且需连接 Wokwi 云端 API，必须在非沙箱（`BypassSandbox: true`）下运行 —— `#windows #wokwi`

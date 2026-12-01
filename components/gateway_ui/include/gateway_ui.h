@@ -17,7 +17,20 @@ typedef struct {
     bool                wifi_connected;
     bool                mqtt_connected;
     bool                sim_offline;
+    char                ip_str[20];
 } gateway_ui_state_t;
+
+/**
+ * @brief Callback invoked when the user presses the NET button to toggle simulated offline mode.
+ *
+ * @return The updated simulated-offline state after toggling.
+ */
+typedef bool (*gateway_ui_toggle_sim_offline_cb_t)(void);
+
+/**
+ * @brief Register the callback used to toggle simulated offline mode from the UI NET button.
+ */
+void gateway_ui_set_toggle_sim_offline_cb(gateway_ui_toggle_sim_offline_cb_t cb);
 
 /**
  * @brief Initialize ILI9341 SPI panel, esp_lvgl_port, LVGL screens, GPIO buttons, and sleep timer.
