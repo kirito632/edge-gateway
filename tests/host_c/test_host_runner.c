@@ -411,7 +411,7 @@ static void test_cache_v2_to_v3_upgrade_and_pending_verify_guard(void)
     ASSERT_EQ_ERR(edge_cache_push("{\"seq\":2}", 9U), ESP_OK, "push legacy v2 #2");
 
     /* Simulate OTA reboot into PENDING_VERIFY with un-drained v2 records */
-    shim_set_ota_pending_verify(true);
+    edge_storage_set_ota_pending_verify(true);
     ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "reboot into PENDING_VERIFY with v2");
     ASSERT_TRUE(!edge_cache_is_v3_active(), "v2 compat active while v2 pending + PENDING_VERIFY");
     ASSERT_EQ_U32(edge_cache_pending_count(), 2U, "2 v2 pending");
@@ -446,7 +446,7 @@ static void test_cache_v2_to_v3_upgrade_and_pending_verify_guard(void)
     ASSERT_EQ_ERR(edge_cache_ack(), ESP_OK, "ack v2 r4");
 
     /* Confirm OTA valid -> next push_record switches cleanly at sector boundary to v3 */
-    shim_set_ota_pending_verify(false);
+    edge_storage_set_ota_pending_verify(false);
     edge_telemetry_record_t r5 = {
         .boot_id = 2U, .seq = 5U, .timestamp_ms = 5000U,
         .temperature = 28.0f, .humidity = 52.0f, .light_lux = 500.0f,

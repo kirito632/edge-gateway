@@ -184,6 +184,7 @@ static void check_ota_self_test(void)
     if (s_sensor_task_alive && s_mqtt_task_alive && s_live_task_alive &&
         net_mqtt_is_wifi_connected() && net_mqtt_is_connected() && net_mqtt_has_broker_ack()) {
         if (edge_ota_confirm_valid() == ESP_OK) {
+            edge_storage_set_ota_pending_verify(false);
             s_ota_self_test_done = true;
         }
         return;
@@ -773,6 +774,7 @@ void app_main(void)
     ESP_LOGI(TAG, " ESP32-S3 Industrial Edge Gateway Starting...");
     ESP_LOGI(TAG, "==============================================");
 
+    edge_storage_set_ota_pending_verify(edge_ota_is_pending_verify());
     ESP_ERROR_CHECK(edge_storage_init());
     (void)cmd_auth_init();
 

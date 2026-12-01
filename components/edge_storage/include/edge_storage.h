@@ -52,6 +52,12 @@ esp_err_t edge_storage_init(void);
 uint32_t edge_storage_get_boot_id(void);
 
 /**
+ * @brief Inject whether the running OTA image is currently in PENDING_VERIFY state.
+ *        During PENDING_VERIFY, cache stays in v2-compatible mode and defers v3 upgrade.
+ */
+void edge_storage_set_ota_pending_verify(bool pending);
+
+/**
  * @brief Load persistent gateway config from NVS (falls back to safe defaults on first boot).
  */
 esp_err_t edge_config_load(gateway_config_t *out_cfg);

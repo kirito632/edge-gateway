@@ -13,9 +13,9 @@
 | `app_main` (双通道遥测、批量补传、指令鉴权、OTA 自检与运行时诊断) | `main/app_main.c` | `tests/test_dual_channel_payload.py` + `tests/test_cmd_auth.py` + `tests/test_partition_layout.py` + `idf.py build` | m6-ui-coredump / 2026-11-30 |
 | `gateway_ui` (LVGL 脏检查按需重绘、GPIO 边沿中断消抖与 10s 息屏) | `components/gateway_ui/gateway_ui.c` | `idf.py build` + Wokwi ILI9341/四键手工验收 | m6-ui-coredump / 2026-11-30 |
 | `modbus_rtu` (RS485 半双工互斥、异常帧与在线质量掩码) | `components/modbus_rtu/modbus_rtu.c` | `tests/test_modbus_protocol.py` + `tests/test_c_host_suite.py` + `idf.py build` | m4-compact-cache / 2026-11-30 |
-| `edge_config` (NVS 参数与 `boot_id` 持久化) | `components/edge_storage/edge_storage.c` | `tests/test_c_host_suite.py` + `idf.py build` | m3-async-syslog / 2026-11-30 |
-| `edge_cache` (NOR Flash 紧凑缓存 v3 与 v2 兼容) | `components/edge_storage/edge_storage.c` | `tests/test_c_host_suite.py` | m4-compact-cache / 2026-11-30 |
-| `edge_syslog` (NOR Flash 异步环形日志 v2) | `components/edge_storage/edge_storage.c` | `tests/test_c_host_suite.py` + `idf.py build` | m3-async-syslog / 2026-11-30 |
+| `edge_config` (NVS 参数与 `boot_id` 持久化) | `components/edge_storage/edge_config.c` | `tests/test_c_host_suite.py` + `idf.py build` | m1-edge-storage-split / 2026-12-01 |
+| `edge_cache` (NOR Flash 紧凑缓存 v3 与 v2 兼容) | `components/edge_storage/edge_storage.c` | `tests/test_c_host_suite.py` | m1-ota-decouple / 2026-12-01 |
+| `edge_syslog` (NOR Flash 异步环形日志 v2) | `components/edge_storage/edge_syslog.c` | `tests/test_c_host_suite.py` + `idf.py build` | m1-edge-storage-split / 2026-12-01 |
 | `edge_ota` (双分区 OTA、防降级与防变砖回滚) | `components/edge_ota/edge_ota.c` | `tests/test_cmd_auth.py` + 双配置 `idf.py build` + Wokwi/MQTT 手工验收 | m5-auth-tls-ota / 2026-11-30 |
 
 ## 登记块
@@ -53,7 +53,7 @@
 - 错误码: `ESP_ERR_NO_MEM`(创建状态互斥锁失败)；`ESP_FAIL`(`lvgl_port_add_disp` 失败)
 
 ### 模块: `edge_config` (NVS 参数与 `boot_id` 持久化)
-- Owner: `components/edge_storage/edge_storage.c`（配置命名空间 `"gw_cfg"` 受独立 `s_cfg_mutex` 保护，与 `s_flash_mutex` 解耦；启动计数命名空间 `"gw_sys"` 存 `boot_id`）
+- Owner: `components/edge_storage/edge_config.c`（配置命名空间 `"gw_cfg"` 受独立 `s_cfg_mutex` 保护，与 `s_flash_mutex` 解耦；启动计数命名空间 `"gw_sys"` 由 `edge_storage.c` 存 `boot_id`）
 - States: `DEFAULTS`(首次启动/已执行 `factory_reset`) `PERSISTED`(已写入 NVS 并 `nvs_commit`)
 - 并发/防重/取消/幂等: `edge_storage_init()` 幂等初始化 NVS 并将 `"gw_sys"/"boot_id"` 单调加 1；`edge_config_save()` 仅在值发生变化时写入并提交，降低 Flash 磨损。
 - 恢复: `ESP_ERR_NVS_NO_FREE_PAGES`/`ESP_ERR_NVS_NEW_VERSION_FOUND` 自动擦除重建；`ESP_ERR_NVS_NOT_FOUND` 或非法范围自动回退默认值（`1000ms`、`relay=0`）；`factory_reset` 仅擦除 `"gw_cfg"`，不重置 `"gw_sys"` 的 `boot_id`。
@@ -62,14 +62,14 @@
 
 ### 模块: `edge_cache` (NOR Flash 紧凑缓存 v3 与 v2 兼容)
 - Owner: `components/edge_storage/edge_storage.c`（自定义 `cache` 分区，v3 为 `32B` 定长槽位 / `128` 槽每扇区，v2 为 `128B` 定长槽位，`s_flash_mutex` 保护）
-- States: `EMPTY`(`pending==0`) `ACTIVE`(`0 < pending < max_slots`) `FULL`(`pending == max_slots`)；运行模式分 `V2_COMPAT`（存在未排空 v2 或 OTA `PENDING_VERIFY`）与 `V3_COMPACT`（`edge_cache_is_v3_active()==true`）
-- 并发/防重/取消/幂等: 全接口受 `s_flash_mutex` 保护；v2/v3 均采用两阶段原子提交（先写体部再写 `0x5A5AA5A6`/`0x5A5AA5B6`），逻辑删除与坏槽位作废均通过 NOR 1→0 位清零（`0x5A5AA500`）；`edge_cache_peek_batch()` + `edge_cache_ack_n()` 支持批量 FIFO 读取与确认；判空以 `s_cache_pending_cnt == 0` 为唯一判据。
+- States: `EMPTY`(`pending==0`) `ACTIVE`(`0 < pending < max_slots`) `FULL`(`pending == max_slots`)；运行模式分 `V2_COMPAT`（存在未排空 v2 或外部注入的 `PENDING_VERIFY`）与 `V3_COMPACT`（`edge_cache_is_v3_active()==true`）
+- 并发/防重/取消/幂等: 全接口受 `s_flash_mutex` 保护；由调用方通过 `edge_storage_set_ota_pending_verify(bool)` 注入 OTA 待验证态（默认 `false`，不反向依赖 `app_update`）；v2/v3 均采用两阶段原子提交（先写体部再写 `0x5A5AA5A6`/`0x5A5AA5B6`），逻辑删除与坏槽位作废均通过 NOR 1→0 位清零（`0x5A5AA500`）；`edge_cache_peek_batch()` + `edge_cache_ack_n()` 支持批量 FIFO 读取与确认；判空以 `s_cache_pending_cnt == 0` 为唯一判据。
 - 恢复: `scan_cache_partition()` 采用扇区头索引扫描（先读 256 个扇区首 32B，再仅细扫尾扇区与最新 `SENT` 候选扇区）恢复 `write_off`、`read_off` 与 `pending_count`；v2 排空且固件非 `PENDING_VERIFY` 后在下一扇区边界自动切至 v3。
 - 跃迁: `EMPTY` + `push_record` -> `ACTIVE`；`ACTIVE` + 写满 -> `FULL`；`V2_COMPAT` + `pending==0 && !PENDING_VERIFY` -> `V3_COMPACT`
 - 错误码: `ESP_ERR_NOT_FOUND`(队空)、`ESP_ERR_NOT_SUPPORTED`(`V2_COMPAT` 下调用 `peek_batch`)、`ESP_ERR_INVALID_CRC`(载荷 CRC 损坏并持久化作废)、`ESP_ERR_INVALID_STATE`(记录头非法)、`ESP_ERR_INVALID_SIZE`(调用方缓冲不足)、`ESP_ERR_INVALID_ARG`(空指针/超长)
 
 ### 模块: `edge_syslog` (NOR Flash 异步环形日志 v2)
-- Owner: `components/edge_storage/edge_storage.c`（自定义 `syslog` 分区，`64B` 定长槽位，`SYSLOG_MAGIC_V2=0xA55B` + 单调 `seq_id` + 截断 `boot_id_lo`；有界队列 `s_log_queue` 深度 `32` + Core 0 低优先级 `syslog_wr` 后台任务 + `s_flash_mutex`）
+- Owner: `components/edge_storage/edge_syslog.c`（自定义 `syslog` 分区，`64B` 定长槽位，`SYSLOG_MAGIC_V2=0xA55B` + 单调 `seq_id` + 截断 `boot_id_lo`；有界队列 `s_log_queue` 深度 `32` + Core 0 低优先级 `syslog_wr` 后台任务 + 共享 `s_flash_mutex`）
 - States: `EMPTY`(`cnt==0`) `ACTIVE`(`!wrapped`) `WRAPPED`(`s_log_wrapped==true`)
 - 并发/防重/取消/幂等: `edge_syslog_write()` 非阻塞入队（调用时刻捕获 `timestamp_ms`，队满返回 `ESP_ERR_NO_MEM` 并累加 `edge_syslog_drop_count()`）；`syslog_wr` 每批最多写 8 条后释放 `s_flash_mutex` 并喂 TWDT（`<=500ms`）；受控重启/回滚前调用 `edge_syslog_flush(timeout_ms)`；旧版 `0xA55A` 条目冷启动安全忽略并在后续擦写回收。
 - 恢复: `scan_syslog_partition()` 按全局最大有效 `seq_id` 定位 `s_log_write_off` 与 `s_log_wrapped`（整槽位非全 `0xFF` 脏槽对齐至下一扇区），消除满环停在扇区边界无 `0xFFFF` 空槽时的误重置缺陷。
