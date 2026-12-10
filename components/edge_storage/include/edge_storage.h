@@ -30,6 +30,17 @@ typedef struct {
     char           msg[56];
 } edge_syslog_record_t;
 
+typedef struct {
+    uint32_t boot_id;
+    uint32_t seq;
+    uint32_t timestamp_ms;
+    float    temperature;
+    float    humidity;
+    float    light_lux;
+    bool     relay_state;
+    uint8_t  quality_mask;
+} edge_telemetry_record_t;
+
 /**
  * @brief Initialize NVS, Flash partitions (cache + syslog) and FreeRTOS mutexes.
  */
@@ -39,6 +50,12 @@ esp_err_t edge_storage_init(void);
  * @brief Return the monotonic persistent boot ID incremented once per boot in NVS ("gw_sys").
  */
 uint32_t edge_storage_get_boot_id(void);
+
+/**
+ * @brief Inject whether the running OTA image is currently in PENDING_VERIFY state.
+ *        During PENDING_VERIFY, cache stays in v2-compatible mode and defers v3 upgrade.
+ */
+void edge_storage_set_ota_pending_verify(bool pending);
 
 /**
  * @brief Load persistent gateway config from NVS (falls back to safe defaults on first boot).
@@ -81,6 +98,11 @@ uint32_t edge_cache_total_pushed(void);
 uint32_t edge_cache_total_drained(void);
 
 /**
+ * @brief Return cumulative count of corrupted/invalid cache slots invalidated since boot.
+ */
+uint32_t edge_cache_corrupt_count(void);
+
+/**
  * @brief Peek the oldest unacknowledged entry without erasing it.
  */
 esp_err_t edge_cache_peek(char *out_json, size_t max_len, size_t *out_len);
@@ -91,14 +113,60 @@ esp_err_t edge_cache_peek(char *out_json, size_t max_len, size_t *out_len);
 esp_err_t edge_cache_ack(void);
 
 /**
- * @brief Append a structured log entry into the syslog Flash partition.
+ * @brief Push a structured telemetry record into the offline Flash ring buffer (v3 binary or v2 compat).
+ */
+esp_err_t edge_cache_push_record(const edge_telemetry_record_t *rec);
+
+/**
+ * @brief Peek up to max_count oldest unacknowledged v3 records in FIFO order.
+ *        Returns ESP_ERR_NOT_SUPPORTED when the cache is in v2 compatibility mode.
+ */
+esp_err_t edge_cache_peek_batch(edge_telemetry_record_t *out_recs, size_t max_count, size_t *out_count);
+
+/**
+ * @brief Mark up to count oldest v3 entries as sent via NOR Flash bit-clearing.
+ */
+esp_err_t edge_cache_ack_n(size_t count);
+
+/**
+ * @brief Return true if the cache is currently operating in compact v3 binary mode.
+ */
+bool edge_cache_is_v3_active(void);
+
+/**
+ * @brief Return bytes read from Flash during the most recent cold-boot cache scan.
+ */
+uint32_t edge_cache_last_scan_bytes(void);
+
+/**
+ * @brief Return duration in microseconds of the most recent cold-boot cache scan.
+ */
+uint32_t edge_cache_last_scan_us(void);
+
+/**
+ * @brief Append a structured log entry into the async syslog queue (non-blocking).
  */
 esp_err_t edge_syslog_write(gw_log_level_t level, const char *msg);
 
 /**
- * @brief Append a printf-formatted log entry into the syslog Flash partition.
+ * @brief Append a printf-formatted log entry into the async syslog queue (non-blocking).
  */
 esp_err_t edge_syslog_writef(gw_log_level_t level, const char *fmt, ...);
+
+/**
+ * @brief Wait for queued syslog entries to be flushed to NOR Flash.
+ */
+esp_err_t edge_syslog_flush(uint32_t timeout_ms);
+
+/**
+ * @brief Return cumulative count of syslog entries dropped due to full async queue since boot.
+ */
+uint32_t edge_syslog_drop_count(void);
+
+/**
+ * @brief Return remaining stack high-water mark (in bytes) of the async syslog writer task, or 0 if not running.
+ */
+uint32_t edge_syslog_get_task_stack_hwm_bytes(void);
 
 /**
  * @brief Return total valid log entries currently stored in the syslog Flash partition.

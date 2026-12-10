@@ -1,6 +1,6 @@
 # Implementation Plan: esp32-s3-edge-gateway v1.1 (Reliability, Throughput & Security Hardening)
 
-> **Status**: `Active`
+> **Status**: `Completed (Frozen)`
 > **Design & Architecture Notes**: [design.md](design.md)
 > **Predecessor**: [../v1.0/tasks.md](../v1.0/tasks.md)
 
@@ -70,8 +70,8 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: Wokwi 仿真 + MQTTX 连续下发 `set_relay` / `set_interval` 并切换 `[N]` 断网键，无 TWDT 复位或帧错乱
 
-- [ ] 3. NOR Flash 掉电原子提交、Syslog 恢复修复与异步日志落盘 (`M3`: `G3`)
-  - [ ] 3.1 实现 `edge_cache` 两阶段掉电原子写入与坏槽位持久化作废 ([design.md §2.3, §4](design.md))
+- [x] 3. NOR Flash 掉电原子提交、Syslog 恢复修复与异步日志落盘 (`M3`: `G3`)
+  - [x] 3.1 实现 `edge_cache` 两阶段掉电原子写入与坏槽位持久化作废 ([design.md §2.3, §4](design.md))
     - Meta: `Track: R | Redlines: #2, #6 | Verify: full | Depends on: 1.3`
     - Files: `components/edge_storage/edge_storage.c`, `components/edge_storage/include/edge_storage.h`, `tests/host_c/test_host_runner.c`, `tests/test_cache_ring_recovery.py` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -81,7 +81,7 @@
       - 在宿主机 C 单测中对单条写入全字节偏移范围做掉电中断故障注入，断言恢复后已确认数据不重发、已提交数据零丢失、`pending_count` 与实际可读条数严格一致。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
 
-  - [ ] 3.2 重构 `syslog` 条目序号结构以根治满环扇区边界冷启动恢复盲点 ([design.md §2.3, §3](design.md))
+  - [x] 3.2 重构 `syslog` 条目序号结构以根治满环扇区边界冷启动恢复盲点 ([design.md §2.3, §3](design.md))
     - Meta: `Track: R | Redlines: #2 | Verify: full | Depends on: 3.1`
     - Files: `components/edge_storage/edge_storage.c`, `components/edge_storage/include/edge_storage.h`, `tests/host_c/test_host_runner.c` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -90,7 +90,7 @@
       - 宿主机 C 单测覆盖未满环、跨扇区满环回绕、恰好停在扇区首地址掉电及跨多次重启倒序分页读取用例。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
 
-  - [ ] 3.3 将 `syslog` 落盘改为异步后台队列并解耦 NVS 锁争用 ([design.md §2.3, §4](design.md))
+  - [x] 3.3 将 `syslog` 落盘改为异步后台队列并解耦 NVS 锁争用 ([design.md §2.3, §4](design.md))
     - Meta: `Track: R | Redlines: #6 | Verify: full | Depends on: 3.2`
     - Files: `components/edge_storage/edge_storage.c`, `components/edge_storage/include/edge_storage.h`, `main/app_main.c`, `components/edge_ota/edge_ota.c` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -100,7 +100,7 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: 在 3.4 Checkpoint 验证日志高频写入期间 LVGL 翻页响应及远程 `reboot` / `rollback` 尾日志留存
 
-  - [ ] 3.4 Checkpoint — M3 掉电一致性与异步日志实测收口
+  - [x] 3.4 Checkpoint — M3 掉电一致性与异步日志实测收口
     - Meta: `Track: N | Redlines: none | Verify: full | Depends on: 3.1, 3.2, 3.3`
     - Files: none
     - Spec:
@@ -108,8 +108,8 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: Wokwi 仿真触发断网缓存、切换 `[P]`/`[U]`/`[D]` 查看 Syslog 并执行重启恢复验证
 
-- [ ] 4. 紧凑缓存 v3、冷启动加速与高吞吐批量补传 (`M4`: `G4`)
-  - [ ] 4.1 引入紧凑二进制缓存格式 v3、扇区头索引加速扫描与 v2 无损排空兼容 ([design.md §2.4, §3, §4](design.md))
+- [x] 4. 紧凑缓存 v3、冷启动加速与高吞吐批量补传 (`M4`: `G4`)
+  - [x] 4.1 引入紧凑二进制缓存格式 v3、扇区头索引加速扫描与 v2 无损排空兼容 ([design.md §2.4, §3, §4](design.md))
     - Meta: `Track: R | Redlines: #2, #6 | Verify: full | Depends on: 3.4`
     - Files: `components/edge_storage/include/edge_storage.h`, `components/edge_storage/edge_storage.c`, `tests/host_c/test_host_runner.c` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -118,7 +118,7 @@
       - 升级兼容与防回滚保护：冷启动若检测到未排空的 v2 待传槽位，或当前固件处于 OTA `PENDING_VERIFY` 状态，继续以 v2 兼容模式排空/追加，待 v2 排空且固件已确认有效后再在扇区边界切换至 v3。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
 
-  - [ ] 4.2 实现批量 Peek/Ack 接口、历史通道批量补传与实时通道非阻塞入队 ([design.md §2.4, §3, §4](design.md))
+  - [x] 4.2 实现批量 Peek/Ack 接口、历史通道批量补传与实时通道非阻塞入队 ([design.md §2.4, §3, §4](design.md))
     - Meta: `Track: R | Redlines: #1, #5, #6 | Verify: full | Depends on: 4.1`
     - Files: `components/edge_storage/include/edge_storage.h`, `components/edge_storage/edge_storage.c`, `components/net_mqtt/net_mqtt.c`, `main/Kconfig.projbuild`, `main/app_main.c` (sync: `ai-workflow/STATES.md`, `sdkconfig.defaults`, `tests/test_dual_channel_payload.py`)
     - Spec:
@@ -128,7 +128,7 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: 在 4.3 Checkpoint 实测断网积压恢复后的补传吞吐（条/秒）与清空耗时对比
 
-  - [ ] 4.3 Checkpoint — M4 补传吞吐、Flash 擦写与冷启动耗时基准收口
+  - [x] 4.3 Checkpoint — M4 补传吞吐、Flash 擦写与冷启动耗时基准收口
     - Meta: `Track: N | Redlines: none | Verify: full | Depends on: 4.1, 4.2`
     - Files: none
     - Spec:
@@ -136,8 +136,8 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: Wokwi + MQTTX 断网积压后恢复联网，核对历史主题 `(boot, seq)` 连续无丢且吞吐较停等基线显著提升
 
-- [ ] 5. 远程控制面鉴权、TLS 配置分层与端到端 OTA 安全闭环 (`M5`: `G5`)
-  - [ ] 5.1 接入 SNTP 时间同步并实现下行指令 HMAC-SHA256 防重放鉴权 ([design.md §2.5, §3](design.md))
+- [x] 5. 远程控制面鉴权、TLS 配置分层与端到端 OTA 安全闭环 (`M5`: `G5`)
+  - [x] 5.1 接入 SNTP 时间同步并实现下行指令 HMAC-SHA256 防重放鉴权 ([design.md §2.5, §3](design.md))
     - Meta: `Track: R | Redlines: #1, #3, #4, #5, #6 | Verify: full | Depends on: 2.3`
     - Files: `components/net_mqtt/include/net_mqtt.h`, `components/net_mqtt/net_mqtt.c`, `main/Kconfig.projbuild`, `main/app_main.c`, `tests/test_cmd_auth.py` (sync: `ai-workflow/STATES.md`, `ai-workflow/MEMORY.md`)
     - Spec:
@@ -147,7 +147,7 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: 在 5.3 Checkpoint 用 MQTTX 验证合法签名放行、篡改参数拒绝与重放指令拦截
 
-  - [ ] 5.2 补齐 MQTTS 支持、OTA 端到端业务自检、防降级校验与生产安全叠加配置 ([design.md §2.5, §3, §4](design.md))
+  - [x] 5.2 补齐 MQTTS 支持、OTA 端到端业务自检、防降级校验与生产安全叠加配置 ([design.md §2.5, §3, §4](design.md))
     - Meta: `Track: R | Redlines: #3, #4, #5, #6 | Verify: full | Depends on: 5.1`
     - Files: `components/net_mqtt/net_mqtt.c`, `components/edge_ota/edge_ota.c`, `main/app_main.c`, `sdkconfig.defaults.prod`, `.github/workflows/ci.yml` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -158,7 +158,7 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + 默认配置与 `sdkconfig.defaults.prod` 叠加配置 `idf.py build` 均零新增警告
     - Hardware/Sim Gate: 在 5.3 Checkpoint 演练 MQTTS 连接、`PENDING_VERIFY` 期间二次 OTA 拦截及端到端自检确认/超时回滚
 
-  - [ ] 5.3 Checkpoint — M5 控制面安全与双配置 OTA 演练收口
+  - [x] 5.3 Checkpoint — M5 控制面安全与双配置 OTA 演练收口
     - Meta: `Track: N | Redlines: none | Verify: full | Depends on: 5.1, 5.2`
     - Files: none
     - Spec:
@@ -166,8 +166,8 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + 双配置 `idf.py build` 零新增警告
     - Hardware/Sim Gate: Wokwi / MQTTX 完成签名指令验证、OTA 升级自检确认与断网超时自动回滚演练
 
-- [ ] 6. LVGL 按需重绘优化与现场崩溃可观测性 (`M6`: `G6`)
-  - [ ] 6.1 实现 LVGL 控件脏检查按需刷新与 GPIO 按键中断消抖 ([design.md §2.6](design.md))
+- [x] 6. LVGL 按需重绘优化与现场崩溃可观测性 (`M6`: `G6`)
+  - [x] 6.1 实现 LVGL 控件脏检查按需刷新与 GPIO 按键中断消抖 ([design.md §2.6](design.md))
     - Meta: `Track: R | Redlines: #5, #6 | Verify: full | Depends on: 2.3`
     - Files: `components/gateway_ui/gateway_ui.c`, `main/Kconfig.projbuild` (sync: `sdkconfig.defaults`)
     - Spec:
@@ -177,7 +177,7 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: 在 6.3 Checkpoint 验证 Wokwi ILI9341 显示、四键消抖响应及 10s 息屏唤醒
 
-  - [ ] 6.2 追加 Flash `coredump` 分区并扩展运行时栈/堆水位与复位原因诊断 ([design.md §2.6, §4](design.md))
+  - [x] 6.2 追加 Flash `coredump` 分区并扩展运行时栈/堆水位与复位原因诊断 ([design.md §2.6, §4](design.md))
     - Meta: `Track: R | Redlines: #1, #2, #5 | Verify: full | Depends on: 3.4`
     - Files: `partitions.csv`, `sdkconfig.defaults`, `main/app_main.c` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -186,7 +186,7 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
     - Hardware/Sim Gate: 在 6.3 Checkpoint 通过 MQTTX 下发 `get_status` 核对新增健康诊断字段与各任务实测栈余量
 
-  - [ ] 6.3 Checkpoint — v1.1 全量回归、性能对比汇总与里程碑收口
+  - [x] 6.3 Checkpoint — v1.1 全量回归、性能对比汇总与里程碑收口
     - Meta: `Track: N | Redlines: none | Verify: full | Depends on: 4.3, 5.3, 6.1, 6.2`
     - Files: none
     - Spec:

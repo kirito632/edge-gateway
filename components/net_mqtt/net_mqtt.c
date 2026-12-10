@@ -1,25 +1,35 @@
 #include "net_mqtt.h"
+#include "net_mqtt_puback_ring.h"
 #include "edge_storage.h"
+#include "esp_crt_bundle.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_netif_sntp.h"
+#include "esp_sntp.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "mqtt_client.h"
 #include "nvs_flash.h"
+#include "sdkconfig.h"
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 static const char *TAG = "net_mqtt";
 
-#define MQTT_CMD_MAX_PAYLOAD 256U
+#define MQTT_CMD_MAX_PAYLOAD 384U
+#define SNTP_VALID_EPOCH_MIN 1700000000LL /* 2023-11-14 UTC */
 
 static esp_mqtt_client_handle_t s_mqtt_client = NULL;
-static volatile bool s_wifi_started   = false;
-static volatile bool s_wifi_connected = false;
-static volatile bool s_mqtt_connected = false;
-static volatile bool s_sim_offline    = false;
+static volatile bool s_wifi_started      = false;
+static volatile bool s_wifi_connected    = false;
+static volatile bool s_mqtt_connected    = false;
+static volatile bool s_broker_ack_seen   = false;
+static volatile bool s_sim_offline       = false;
+static bool          s_sntp_started      = false;
+static volatile bool s_sntp_logged       = false;
 static char s_broker_uri[128] = {0};
 static char s_client_id[64]   = {0};
 static char s_ip_str[20]      = "0.0.0.0";
@@ -27,12 +37,12 @@ static char s_ip_str[20]      = "0.0.0.0";
 static char              s_cmd_topic[128]     = {0};
 static net_mqtt_cmd_cb_t s_cmd_cb             = NULL;
 
-static SemaphoreHandle_t s_pub_mutex          = NULL;
-static SemaphoreHandle_t s_puback_sem         = NULL;
-static portMUX_TYPE      s_puback_lock        = portMUX_INITIALIZER_UNLOCKED;
-static int               s_pending_msg_id     = -1;
-static int               s_last_puback_msg_id = -1;
-static esp_err_t         s_puback_result      = ESP_ERR_TIMEOUT;
+static SemaphoreHandle_t      s_pub_mutex      = NULL;
+static SemaphoreHandle_t      s_puback_sem     = NULL;
+static portMUX_TYPE           s_puback_lock    = portMUX_INITIALIZER_UNLOCKED;
+static int                    s_pending_msg_id = -1;
+static net_mqtt_puback_ring_t s_puback_ring;
+static esp_err_t              s_puback_result  = ESP_ERR_TIMEOUT;
 
 static void abort_pending_puback(esp_err_t reason)
 {
@@ -69,11 +79,17 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
         if (s_mqtt_connected) {
             edge_syslog_write(GW_LOG_WARN, "MQTT disconnected");
         }
-        s_mqtt_connected = false;
+        s_mqtt_connected  = false;
+        s_broker_ack_seen = false;
         abort_pending_puback(ESP_ERR_INVALID_STATE);
         ESP_LOGW(TAG, "MQTT disconnected");
         break;
+    case MQTT_EVENT_SUBSCRIBED:
+        s_broker_ack_seen = true;
+        ESP_LOGI(TAG, "MQTT SUBACK received (msg_id=%d)", event->msg_id);
+        break;
     case MQTT_EVENT_PUBLISHED: {
+        s_broker_ack_seen = true;
         bool matched = false;
         portENTER_CRITICAL(&s_puback_lock);
         if (s_pending_msg_id >= 0 && event->msg_id == s_pending_msg_id) {
@@ -81,8 +97,9 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
             s_puback_result  = ESP_OK;
             matched = true;
         } else {
-            /* Guard against PUBACK arriving before esp_mqtt_client_publish() returns */
-            s_last_puback_msg_id = event->msg_id;
+            /* Guard against PUBACK arriving before esp_mqtt_client_publish() returns
+             * without letting concurrent async QoS1 PUBACKs overwrite each other */
+            net_mqtt_puback_ring_record(&s_puback_ring, event->msg_id);
         }
         portEXIT_CRITICAL(&s_puback_lock);
         if (matched && s_puback_sem) {
@@ -123,18 +140,57 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
     }
 }
 
+static void sntp_time_sync_cb(struct timeval *tv)
+{
+    (void)tv;
+    if (!s_sntp_logged) {
+        s_sntp_logged = true;
+        int64_t now = (int64_t)time(NULL);
+        ESP_LOGI(TAG, "SNTP time synchronized (epoch=%lld)", (long long)now);
+        edge_syslog_writef(GW_LOG_INFO, "SNTP synced: %lld", (long long)now);
+    }
+}
+
+static void start_sntp_once(void)
+{
+#if CONFIG_GATEWAY_SNTP_ENABLE
+    if (s_sntp_started) {
+        return;
+    }
+    const char *server = CONFIG_GATEWAY_SNTP_SERVER;
+    if (!server || server[0] == '\0') {
+        return;
+    }
+    esp_sntp_config_t config = ESP_NETIF_SNTP_DEFAULT_CONFIG(server);
+    config.sync_cb = sntp_time_sync_cb;
+    esp_err_t err = esp_netif_sntp_init(&config);
+    if (err == ESP_OK) {
+        s_sntp_started = true;
+        ESP_LOGI(TAG, "SNTP started (server=%s)", server);
+    } else {
+        ESP_LOGW(TAG, "SNTP init failed: %s", esp_err_to_name(err));
+    }
+#endif
+}
+
 static void start_or_reconnect_mqtt(void)
 {
     if (s_sim_offline) {
         return;
     }
     if (!s_mqtt_client) {
-        const esp_mqtt_client_config_t mqtt_cfg = {
+        bool use_tls = (strncmp(s_broker_uri, "mqtts://", 8) == 0) ||
+                       (strncmp(s_broker_uri, "wss://", 6) == 0);
+        esp_mqtt_client_config_t mqtt_cfg = {
             .broker.address.uri = s_broker_uri,
             .credentials.client_id = s_client_id,
             .session.keepalive = 30,
             .network.reconnect_timeout_ms = 2000,
         };
+        if (use_tls) {
+            mqtt_cfg.broker.verification.crt_bundle_attach = esp_crt_bundle_attach;
+            ESP_LOGI(TAG, "MQTT TLS enabled: attached ESP x509 certificate bundle");
+        }
         s_mqtt_client = esp_mqtt_client_init(&mqtt_cfg);
         esp_mqtt_client_register_event(s_mqtt_client, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
         esp_mqtt_client_start(s_mqtt_client);
@@ -153,8 +209,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         }
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         bool was_connected = s_wifi_connected;
-        s_wifi_connected = false;
-        s_mqtt_connected = false;
+        s_wifi_connected  = false;
+        s_mqtt_connected  = false;
+        s_broker_ack_seen = false;
         abort_pending_puback(ESP_ERR_INVALID_STATE);
         strncpy(s_ip_str, "0.0.0.0", sizeof(s_ip_str) - 1);
         if (was_connected && !s_sim_offline) {
@@ -172,6 +229,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         ESP_LOGI(TAG, "Got IP: %s", s_ip_str);
         edge_syslog_writef(GW_LOG_INFO, "Wi-Fi IP %s", s_ip_str);
         s_wifi_connected = true;
+        start_sntp_once();
         start_or_reconnect_mqtt();
     }
 }
@@ -192,6 +250,11 @@ esp_err_t net_mqtt_start(const char *ssid, const char *password,
     if (!s_pub_mutex || !s_puback_sem) {
         return ESP_ERR_NO_MEM;
     }
+
+    portENTER_CRITICAL(&s_puback_lock);
+    s_pending_msg_id = -1;
+    net_mqtt_puback_ring_reset(&s_puback_ring);
+    portEXIT_CRITICAL(&s_puback_lock);
 
     strncpy(s_broker_uri, broker_uri, sizeof(s_broker_uri) - 1);
     strncpy(s_client_id, client_id, sizeof(s_client_id) - 1);
@@ -243,6 +306,22 @@ bool net_mqtt_is_connected(void)
     return s_wifi_connected && s_mqtt_connected && !s_sim_offline;
 }
 
+bool net_mqtt_has_broker_ack(void)
+{
+    return net_mqtt_is_connected() && s_broker_ack_seen;
+}
+
+bool net_mqtt_is_time_synced(void)
+{
+    return (int64_t)time(NULL) >= SNTP_VALID_EPOCH_MIN;
+}
+
+int64_t net_mqtt_get_epoch_sec(void)
+{
+    int64_t now = (int64_t)time(NULL);
+    return (now >= SNTP_VALID_EPOCH_MIN) ? now : 0;
+}
+
 void net_mqtt_set_sim_offline(bool offline)
 {
     if (s_sim_offline == offline) {
@@ -251,8 +330,9 @@ void net_mqtt_set_sim_offline(bool offline)
     s_sim_offline = offline;
     if (offline) {
         ESP_LOGW(TAG, ">>> SIMULATED NETWORK DISCONNECT ENABLED <<<");
-        s_mqtt_connected = false;
-        s_wifi_connected = false;
+        s_mqtt_connected  = false;
+        s_wifi_connected  = false;
+        s_broker_ack_seen = false;
         abort_pending_puback(ESP_ERR_INVALID_STATE);
         strncpy(s_ip_str, "0.0.0.0", sizeof(s_ip_str) - 1);
         edge_syslog_write(GW_LOG_WARN, "NET: Sim OFFLINE");
@@ -301,10 +381,13 @@ esp_err_t net_mqtt_set_cmd_handler(const char *cmd_topic, net_mqtt_cmd_cb_t cb)
 
 esp_err_t net_mqtt_publish(const char *topic, const char *payload)
 {
-    if (!net_mqtt_is_connected() || !s_mqtt_client || !topic || !payload) {
+    if (!topic || !payload) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!net_mqtt_is_connected() || !s_mqtt_client) {
         return ESP_ERR_INVALID_STATE;
     }
-    int msg_id = esp_mqtt_client_publish(s_mqtt_client, topic, payload, 0, 1, 0);
+    int msg_id = esp_mqtt_client_enqueue(s_mqtt_client, topic, payload, 0, 1, 0, true);
     return (msg_id >= 0) ? ESP_OK : ESP_FAIL;
 }
 
@@ -316,7 +399,7 @@ esp_err_t net_mqtt_publish_qos0(const char *topic, const char *payload)
     if (!net_mqtt_is_connected() || !s_mqtt_client) {
         return ESP_ERR_INVALID_STATE;
     }
-    int msg_id = esp_mqtt_client_publish(s_mqtt_client, topic, payload, 0, 0, 0);
+    int msg_id = esp_mqtt_client_enqueue(s_mqtt_client, topic, payload, 0, 0, 0, true);
     return (msg_id >= 0) ? ESP_OK : ESP_FAIL;
 }
 
@@ -338,12 +421,12 @@ esp_err_t net_mqtt_publish_qos1_sync(const char *topic, const char *payload, uin
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* Drain any stale signal before arming a new in-flight message */
+    /* Drain any stale signal and reset ring before arming a new in-flight message */
     xSemaphoreTake(s_puback_sem, 0);
     portENTER_CRITICAL(&s_puback_lock);
-    s_pending_msg_id     = -1;
-    s_last_puback_msg_id = -1;
-    s_puback_result      = ESP_ERR_TIMEOUT;
+    s_pending_msg_id = -1;
+    net_mqtt_puback_ring_reset(&s_puback_ring);
+    s_puback_result  = ESP_ERR_TIMEOUT;
     portEXIT_CRITICAL(&s_puback_lock);
 
     int msg_id = esp_mqtt_client_publish(s_mqtt_client, topic, payload, 0, 1, 0);
@@ -354,10 +437,9 @@ esp_err_t net_mqtt_publish_qos1_sync(const char *topic, const char *payload, uin
 
     bool already_acked = false;
     portENTER_CRITICAL(&s_puback_lock);
-    if (s_last_puback_msg_id == msg_id) {
-        already_acked        = true;
-        s_last_puback_msg_id = -1;
-        s_puback_result      = ESP_OK;
+    if (net_mqtt_puback_ring_consume(&s_puback_ring, msg_id)) {
+        already_acked   = true;
+        s_puback_result = ESP_OK;
     } else {
         s_pending_msg_id = msg_id;
     }

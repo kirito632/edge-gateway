@@ -41,11 +41,9 @@ jobs:
           idf.py build
           idf.py size
 
-      - name: Build production overlay configuration (when present)
+      - name: Build production overlay configuration (with ephemeral signing key)
         run: |
-          if [ -f sdkconfig.defaults.prod ]; then
-            rm -f sdkconfig
-            SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.prod" idf.py -B build_prod reconfigure build size
-          else
-            echo "sdkconfig.defaults.prod not yet present (scheduled for M5); skipping prod overlay build."
-          fi
+          trap 'rm -f ota_signing_key.pem' EXIT
+          espsecure.py generate_signing_key --version 2 ota_signing_key.pem
+          rm -f sdkconfig
+          SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.prod" idf.py -B build_prod reconfigure build size

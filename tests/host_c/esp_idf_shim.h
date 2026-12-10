@@ -76,17 +76,50 @@ uint32_t esp_random(void);
 /* ---- FreeRTOS ---- */
 typedef uint32_t TickType_t;
 typedef int32_t  BaseType_t;
+typedef uint32_t UBaseType_t;
 typedef void    *SemaphoreHandle_t;
+typedef void    *QueueHandle_t;
+typedef void    *TaskHandle_t;
+typedef void   (*TaskFunction_t)(void *);
 
 #define portMAX_DELAY    ((TickType_t)0xFFFFFFFFUL)
 #define pdTRUE           1
 #define pdFALSE          0
+#define pdPASS           1
 #define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
 
 SemaphoreHandle_t xSemaphoreCreateMutex(void);
+SemaphoreHandle_t xSemaphoreCreateBinary(void);
 BaseType_t        xSemaphoreTake(SemaphoreHandle_t sem, TickType_t ticks);
 BaseType_t        xSemaphoreGive(SemaphoreHandle_t sem);
+QueueHandle_t     xQueueCreate(UBaseType_t uxQueueLength, UBaseType_t uxItemSize);
+BaseType_t        xQueueSend(QueueHandle_t xQueue, const void *pvItemToQueue, TickType_t xTicksToWait);
+BaseType_t        xQueueReceive(QueueHandle_t xQueue, void *pvBuffer, TickType_t xTicksToWait);
+UBaseType_t       uxQueueMessagesWaiting(QueueHandle_t xQueue);
+BaseType_t        xTaskCreatePinnedToCore(TaskFunction_t pxTaskCode, const char *pcName,
+                                          uint32_t usStackDepth, void *pvParameters,
+                                          UBaseType_t uxPriority, TaskHandle_t *pxCreatedTask,
+                                          BaseType_t xCoreID);
 void              vTaskDelay(TickType_t ticks);
+void              vTaskDelete(TaskHandle_t xTaskToDelete);
+
+/* ---- esp_task_wdt.h ---- */
+esp_err_t esp_task_wdt_add(TaskHandle_t task_handle);
+esp_err_t esp_task_wdt_reset(void);
+esp_err_t esp_task_wdt_delete(TaskHandle_t task_handle);
+
+/* ---- esp_ota_ops.h ---- */
+typedef enum {
+    ESP_OTA_IMG_NEW             = 0x0U,
+    ESP_OTA_IMG_PENDING_VERIFY  = 0x1U,
+    ESP_OTA_IMG_VALID           = 0x2U,
+    ESP_OTA_IMG_INVALID         = 0x3U,
+    ESP_OTA_IMG_ABORTED         = 0x4U,
+    ESP_OTA_IMG_UNDEFINED       = 0xFFFFFFFFU,
+} esp_ota_img_states_t;
+
+const esp_partition_t *esp_ota_get_running_partition(void);
+esp_err_t esp_ota_get_state_partition(const esp_partition_t *partition, esp_ota_img_states_t *ota_state);
 
 /* ---- NVS ---- */
 typedef uint32_t nvs_handle_t;
@@ -151,6 +184,10 @@ uint32_t shim_flash_erase_count(void);
 uint32_t shim_nvs_commit_count(void);
 uint8_t *shim_get_cache_mem(void);
 uint8_t *shim_get_syslog_mem(void);
+void     shim_set_ota_pending_verify(bool pending);
+void     shim_uart_set_rx(const uint8_t *data, size_t len);
+uint32_t shim_uart_tx_count(void);
+void     shim_uart_reset(void);
 
 #ifdef __cplusplus
 }

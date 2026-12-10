@@ -27,9 +27,23 @@ static uint32_t s_illegal_nor_writes = 0;
 static uint32_t s_erase_count        = 0;
 static uint32_t s_nvs_commits        = 0;
 static int64_t  s_time_us            = 1000000LL;
+static bool     s_ota_pending_verify = false;
+static uint8_t  s_uart_rx_buf[256];
+static size_t   s_uart_rx_len        = 0;
+static size_t   s_uart_rx_pos        = 0;
+static uint32_t s_uart_tx_count      = 0;
+
+static const esp_partition_t s_ota_running_part = {
+    .type    = ESP_PARTITION_TYPE_APP,
+    .subtype = 0x10,
+    .address = 0x20000,
+    .size    = 0x280000,
+    .label   = "ota_0",
+};
 
 /* ---- Simulated Mutex ---- */
 typedef struct {
+    bool is_binary;
     bool locked;
 } shim_mutex_t;
 
@@ -177,9 +191,28 @@ uint32_t esp_random(void)
     return 0x12345678U;
 }
 
+typedef struct {
+    uint8_t    *buf;
+    UBaseType_t cap;
+    UBaseType_t item_size;
+    UBaseType_t head;
+    UBaseType_t tail;
+    UBaseType_t count;
+} shim_queue_t;
+
 SemaphoreHandle_t xSemaphoreCreateMutex(void)
 {
     shim_mutex_t *m = (shim_mutex_t *)calloc(1, sizeof(shim_mutex_t));
+    return (SemaphoreHandle_t)m;
+}
+
+SemaphoreHandle_t xSemaphoreCreateBinary(void)
+{
+    shim_mutex_t *m = (shim_mutex_t *)calloc(1, sizeof(shim_mutex_t));
+    if (m) {
+        m->is_binary = true;
+        m->locked = true;
+    }
     return (SemaphoreHandle_t)m;
 }
 
@@ -197,16 +230,109 @@ BaseType_t xSemaphoreTake(SemaphoreHandle_t sem, TickType_t ticks)
 BaseType_t xSemaphoreGive(SemaphoreHandle_t sem)
 {
     shim_mutex_t *m = (shim_mutex_t *)sem;
-    if (!m || !m->locked) {
+    if (!m) {
+        return pdFALSE;
+    }
+    if (!m->is_binary && !m->locked) {
         return pdFALSE;
     }
     m->locked = false;
     return pdTRUE;
 }
 
+QueueHandle_t xQueueCreate(UBaseType_t uxQueueLength, UBaseType_t uxItemSize)
+{
+    if (uxQueueLength == 0 || uxItemSize == 0) {
+        return NULL;
+    }
+    shim_queue_t *q = (shim_queue_t *)calloc(1, sizeof(shim_queue_t));
+    if (!q) {
+        return NULL;
+    }
+    q->buf = (uint8_t *)calloc(uxQueueLength, uxItemSize);
+    if (!q->buf) {
+        free(q);
+        return NULL;
+    }
+    q->cap = uxQueueLength;
+    q->item_size = uxItemSize;
+    return (QueueHandle_t)q;
+}
+
+BaseType_t xQueueSend(QueueHandle_t xQueue, const void *pvItemToQueue, TickType_t xTicksToWait)
+{
+    (void)xTicksToWait;
+    shim_queue_t *q = (shim_queue_t *)xQueue;
+    if (!q || !pvItemToQueue || q->count >= q->cap) {
+        return pdFALSE;
+    }
+    memcpy(q->buf + (q->tail * q->item_size), pvItemToQueue, q->item_size);
+    q->tail = (q->tail + 1U) % q->cap;
+    q->count++;
+    return pdTRUE;
+}
+
+BaseType_t xQueueReceive(QueueHandle_t xQueue, void *pvBuffer, TickType_t xTicksToWait)
+{
+    (void)xTicksToWait;
+    shim_queue_t *q = (shim_queue_t *)xQueue;
+    if (!q || !pvBuffer || q->count == 0) {
+        return pdFALSE;
+    }
+    memcpy(pvBuffer, q->buf + (q->head * q->item_size), q->item_size);
+    q->head = (q->head + 1U) % q->cap;
+    q->count--;
+    return pdTRUE;
+}
+
+UBaseType_t uxQueueMessagesWaiting(QueueHandle_t xQueue)
+{
+    shim_queue_t *q = (shim_queue_t *)xQueue;
+    return q ? q->count : 0;
+}
+
+BaseType_t xTaskCreatePinnedToCore(TaskFunction_t pxTaskCode, const char *pcName,
+                                   uint32_t usStackDepth, void *pvParameters,
+                                   UBaseType_t uxPriority, TaskHandle_t *pxCreatedTask,
+                                   BaseType_t xCoreID)
+{
+    (void)pxTaskCode;
+    (void)pcName;
+    (void)usStackDepth;
+    (void)pvParameters;
+    (void)uxPriority;
+    (void)xCoreID;
+    if (pxCreatedTask) {
+        *pxCreatedTask = NULL;
+    }
+    return pdPASS;
+}
+
 void vTaskDelay(TickType_t ticks)
 {
     s_time_us += (int64_t)ticks * 1000LL;
+}
+
+void vTaskDelete(TaskHandle_t xTaskToDelete)
+{
+    (void)xTaskToDelete;
+}
+
+esp_err_t esp_task_wdt_add(TaskHandle_t task_handle)
+{
+    (void)task_handle;
+    return ESP_OK;
+}
+
+esp_err_t esp_task_wdt_reset(void)
+{
+    return ESP_OK;
+}
+
+esp_err_t esp_task_wdt_delete(TaskHandle_t task_handle)
+{
+    (void)task_handle;
+    return ESP_OK;
 }
 
 esp_err_t nvs_flash_init(void)
@@ -399,6 +525,7 @@ int uart_write_bytes(uart_port_t uart_num, const void *src, size_t size)
 {
     (void)uart_num;
     (void)src;
+    s_uart_tx_count++;
     return (int)size;
 }
 
@@ -412,10 +539,38 @@ esp_err_t uart_wait_tx_done(uart_port_t uart_num, TickType_t ticks_to_wait)
 int uart_read_bytes(uart_port_t uart_num, void *buf, uint32_t length, TickType_t ticks_to_wait)
 {
     (void)uart_num;
-    (void)buf;
-    (void)length;
     (void)ticks_to_wait;
-    return 0;
+    if (!buf || length == 0 || s_uart_rx_pos >= s_uart_rx_len) {
+        return 0;
+    }
+    size_t avail = s_uart_rx_len - s_uart_rx_pos;
+    size_t to_copy = (length < avail) ? (size_t)length : avail;
+    memcpy(buf, s_uart_rx_buf + s_uart_rx_pos, to_copy);
+    s_uart_rx_pos += to_copy;
+    return (int)to_copy;
+}
+
+void shim_uart_set_rx(const uint8_t *data, size_t len)
+{
+    s_uart_rx_pos = 0;
+    if (!data || len == 0) {
+        s_uart_rx_len = 0;
+        return;
+    }
+    s_uart_rx_len = (len <= sizeof(s_uart_rx_buf)) ? len : sizeof(s_uart_rx_buf);
+    memcpy(s_uart_rx_buf, data, s_uart_rx_len);
+}
+
+uint32_t shim_uart_tx_count(void)
+{
+    return s_uart_tx_count;
+}
+
+void shim_uart_reset(void)
+{
+    s_uart_rx_len   = 0;
+    s_uart_rx_pos   = 0;
+    s_uart_tx_count = 0;
 }
 
 void shim_reset_all(void)
@@ -429,6 +584,10 @@ void shim_reset_all(void)
     s_erase_count        = 0;
     s_nvs_commits        = 0;
     s_time_us            = 1000000LL;
+    s_ota_pending_verify = false;
+    s_uart_rx_len        = 0;
+    s_uart_rx_pos        = 0;
+    s_uart_tx_count      = 0;
 }
 
 void shim_set_time_ms(uint32_t ms)
@@ -464,4 +623,23 @@ uint8_t *shim_get_cache_mem(void)
 uint8_t *shim_get_syslog_mem(void)
 {
     return s_syslog_mem;
+}
+
+const esp_partition_t *esp_ota_get_running_partition(void)
+{
+    return &s_ota_running_part;
+}
+
+esp_err_t esp_ota_get_state_partition(const esp_partition_t *partition, esp_ota_img_states_t *ota_state)
+{
+    if (!partition || !ota_state) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *ota_state = s_ota_pending_verify ? ESP_OTA_IMG_PENDING_VERIFY : ESP_OTA_IMG_VALID;
+    return ESP_OK;
+}
+
+void shim_set_ota_pending_verify(bool pending)
+{
+    s_ota_pending_verify = pending;
 }

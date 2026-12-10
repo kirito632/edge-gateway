@@ -1,0 +1,24 @@
+# Production Security Overlay for esp32-s3-edge-gateway
+# Usage:
+#   SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.prod" idf.py -B build_prod reconfigure build
+#
+# NOTE: Never commit private signing keys (*.pem / *.key) or real production HMAC keys!
+# - Downlink HMAC-SHA256 key MUST be provisioned into NVS namespace "gw_sec" ("cmd_hmac_key") at factory.
+# - OTA signing private key ("ota_signing_key.pem") MUST be provided outside git (ephemeral key in CI).
+
+# 1. Transport Security: HTTPS-only OTA + MQTTS with ESP x509 cert bundle
+CONFIG_ESP_HTTPS_OTA_ALLOW_HTTP=n
+CONFIG_GATEWAY_MQTT_URI="mqtts://broker.emqx.io:8883"
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+
+# 2. Control-Plane Security: Mandatory SNTP + HMAC-SHA256 anti-replay command auth
+CONFIG_GATEWAY_SNTP_ENABLE=y
+CONFIG_GATEWAY_CMD_AUTH_REQUIRED=y
+CONFIG_GATEWAY_CMD_AUTH_WINDOW_S=300
+
+# 3. Firmware Image Signature Verification (without irreversible eFuse Secure Boot)
+# Generate an ECDSA/RSA test key locally or in CI:
+#   espsecure.py generate_signing_key --version 2 ota_signing_key.pem
+CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT=y
+CONFIG_SECURE_SIGNED_ON_UPDATE_NO_SECURE_BOOT=y
+CONFIG_SECURE_BOOT_SIGNING_KEY="ota_signing_key.pem"

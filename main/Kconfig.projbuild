@@ -63,6 +63,15 @@ menu "Edge Gateway Configuration"
         help
             Maximum time to wait for broker PUBACK before treating a QoS1 publish as failed.
 
+    config GATEWAY_HISTORY_BATCH_SIZE
+        int "History Backfill Max Batch Size (1 = single JSON, >1 = JSON array)"
+        default 1
+        range 1 16
+        help
+            Maximum number of cached v3 records packed into one QoS1 history MQTT
+            publish during offline backfill. Set to 1 to keep the original single
+            JSON object contract; set >1 for high-throughput batch array backfill.
+
     config GATEWAY_RS485_TX_PIN
         int "RS485 UART TX GPIO"
         default 17
@@ -141,11 +150,75 @@ menu "Edge Gateway Configuration"
             default 7
 
         config GATEWAY_SCREEN_SLEEP_SEC
-            int "Idle Screen Sleep Timeout (seconds)"
+            int "Idle Screen Sleep Timeout (seconds, 0 to disable)"
             default 10
-            range 5 300
+            range 0 300
             help
                 Turn off screen automatically after this many seconds of button inactivity.
+                Set to 0 to keep the screen always on (never sleep).
+
+        config GATEWAY_LCD_PIXEL_CLOCK_MHZ
+            int "ILI9341 SPI Pixel Clock (MHz)"
+            default 20
+            range 10 40
+            help
+                SPI pixel clock frequency in MHz for the ILI9341 display panel.
+
+        config GATEWAY_LCD_DOUBLE_BUFFER
+            bool "Enable LVGL Double Framebuffer (falls back to single if DMA RAM is low)"
+            default n
+            help
+                Allocate two LVGL partial draw buffers in DMA-capable internal RAM to overlap
+                rendering and SPI DMA transfers. Automatically falls back to single buffering
+                when contiguous internal DMA RAM is insufficient.
+
+        config GATEWAY_TOUCH_ENABLE
+            bool "Enable XPT2046 Resistive Touch Controller (SPI3)"
+            default n
+            help
+                Enable XPT2046 resistive touchscreen over dedicated SPI3 bus and register
+                an LVGL pointer input device for on-screen navigation buttons.
+
+        config GATEWAY_TOUCH_CLK_PIN
+            int "XPT2046 Touch T_CLK GPIO"
+            default 42
+            depends on GATEWAY_TOUCH_ENABLE
+
+        config GATEWAY_TOUCH_CS_PIN
+            int "XPT2046 Touch T_CS GPIO"
+            default 41
+            depends on GATEWAY_TOUCH_ENABLE
+
+        config GATEWAY_TOUCH_MOSI_PIN
+            int "XPT2046 Touch T_DIN (MOSI) GPIO"
+            default 40
+            depends on GATEWAY_TOUCH_ENABLE
+
+        config GATEWAY_TOUCH_MISO_PIN
+            int "XPT2046 Touch T_DO (MISO) GPIO"
+            default 13
+            depends on GATEWAY_TOUCH_ENABLE
+
+        config GATEWAY_TOUCH_IRQ_PIN
+            int "XPT2046 Touch T_IRQ GPIO (-1 to poll without IRQ)"
+            default 15
+            range -1 48
+            depends on GATEWAY_TOUCH_ENABLE
+
+        config GATEWAY_TOUCH_SWAP_XY
+            bool "Swap Touch X and Y Axes"
+            default n
+            depends on GATEWAY_TOUCH_ENABLE
+
+        config GATEWAY_TOUCH_MIRROR_X
+            bool "Mirror Touch X Axis"
+            default y
+            depends on GATEWAY_TOUCH_ENABLE
+
+        config GATEWAY_TOUCH_MIRROR_Y
+            bool "Mirror Touch Y Axis"
+            default y
+            depends on GATEWAY_TOUCH_ENABLE
 
     endmenu
 
@@ -171,6 +244,41 @@ menu "Edge Gateway Configuration"
             default ""
             help
                 Optional fallback firmware URL used when an MQTT 'ota' command omits the 'url' field.
+
+    endmenu
+
+    menu "Security & SNTP Time Sync Configuration"
+
+        config GATEWAY_SNTP_ENABLE
+            bool "Enable Non-Blocking SNTP Time Sync"
+            default y
+            help
+                Start non-blocking SNTP synchronization after Wi-Fi obtains an IPv4 address.
+                Used for wall-clock timestamping and downlink command time-window validation.
+
+        config GATEWAY_SNTP_SERVER
+            string "SNTP Server Hostname"
+            default "pool.ntp.org"
+            depends on GATEWAY_SNTP_ENABLE
+            help
+                Primary NTP server hostname for SNTP synchronization.
+
+        config GATEWAY_CMD_AUTH_REQUIRED
+            bool "Require HMAC-SHA256 Auth on Downlink Commands"
+            default n
+            help
+                When disabled (dev/Wokwi mode), unsigned commands are accepted for ease of
+                debugging while signed commands are still verified. When enabled (production),
+                every downlink command MUST carry valid ts, nonce, and HMAC-SHA256 sig
+                verified against the key provisioned in NVS namespace "gw_sec" ("cmd_hmac_key").
+
+        config GATEWAY_CMD_AUTH_WINDOW_S
+            int "Downlink Command Time Window (seconds)"
+            default 300
+            range 30 3600
+            help
+                Maximum allowed skew between gateway clock (SNTP epoch when synced, or
+                monotonic uptime seconds when unsynced) and downlink command ts field.
 
     endmenu
 

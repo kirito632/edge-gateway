@@ -19,12 +19,15 @@ SHIM_FORWARD_HEADERS = (
     "esp_timer.h",
     "esp_log.h",
     "esp_random.h",
+    "esp_ota_ops.h",
     "nvs.h",
     "nvs_flash.h",
     "sdkconfig.h",
     "freertos/FreeRTOS.h",
     "freertos/semphr.h",
+    "freertos/queue.h",
     "freertos/task.h",
+    "esp_task_wdt.h",
     "driver/uart.h",
 )
 
@@ -71,6 +74,9 @@ class TestHostCSuite(unittest.TestCase):
                 HOST_C_DIR / "esp_idf_shim.c",
                 HOST_C_DIR / "test_host_runner.c",
                 ROOT / "components" / "edge_storage" / "edge_storage.c",
+                ROOT / "components" / "edge_storage" / "edge_config.c",
+                ROOT / "components" / "edge_storage" / "edge_syslog.c",
+                ROOT / "components" / "edge_storage" / "edge_cache_v3_codec.c",
                 ROOT / "components" / "modbus_rtu" / "modbus_rtu.c",
             ]
             cmd = [
@@ -83,7 +89,9 @@ class TestHostCSuite(unittest.TestCase):
                 f"-I{inc_dir}",
                 f"-I{HOST_C_DIR}",
                 f"-I{ROOT / 'components' / 'edge_storage' / 'include'}",
+                f"-I{ROOT / 'components' / 'edge_storage' / 'priv_include'}",
                 f"-I{ROOT / 'components' / 'modbus_rtu' / 'include'}",
+                f"-I{ROOT / 'components' / 'net_mqtt'}",
                 *[str(s) for s in sources],
                 "-lm",
                 "-o",
