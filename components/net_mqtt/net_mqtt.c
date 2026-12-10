@@ -1,4 +1,5 @@
 #include "net_mqtt.h"
+#include "net_mqtt_puback_ring.h"
 #include "edge_storage.h"
 #include "esp_crt_bundle.h"
 #include "esp_event.h"
@@ -36,12 +37,12 @@ static char s_ip_str[20]      = "0.0.0.0";
 static char              s_cmd_topic[128]     = {0};
 static net_mqtt_cmd_cb_t s_cmd_cb             = NULL;
 
-static SemaphoreHandle_t s_pub_mutex          = NULL;
-static SemaphoreHandle_t s_puback_sem         = NULL;
-static portMUX_TYPE      s_puback_lock        = portMUX_INITIALIZER_UNLOCKED;
-static int               s_pending_msg_id     = -1;
-static int               s_last_puback_msg_id = -1;
-static esp_err_t         s_puback_result      = ESP_ERR_TIMEOUT;
+static SemaphoreHandle_t      s_pub_mutex      = NULL;
+static SemaphoreHandle_t      s_puback_sem     = NULL;
+static portMUX_TYPE           s_puback_lock    = portMUX_INITIALIZER_UNLOCKED;
+static int                    s_pending_msg_id = -1;
+static net_mqtt_puback_ring_t s_puback_ring;
+static esp_err_t              s_puback_result  = ESP_ERR_TIMEOUT;
 
 static void abort_pending_puback(esp_err_t reason)
 {
@@ -96,8 +97,9 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
             s_puback_result  = ESP_OK;
             matched = true;
         } else {
-            /* Guard against PUBACK arriving before esp_mqtt_client_publish() returns */
-            s_last_puback_msg_id = event->msg_id;
+            /* Guard against PUBACK arriving before esp_mqtt_client_publish() returns
+             * without letting concurrent async QoS1 PUBACKs overwrite each other */
+            net_mqtt_puback_ring_record(&s_puback_ring, event->msg_id);
         }
         portEXIT_CRITICAL(&s_puback_lock);
         if (matched && s_puback_sem) {
@@ -249,6 +251,11 @@ esp_err_t net_mqtt_start(const char *ssid, const char *password,
         return ESP_ERR_NO_MEM;
     }
 
+    portENTER_CRITICAL(&s_puback_lock);
+    s_pending_msg_id = -1;
+    net_mqtt_puback_ring_reset(&s_puback_ring);
+    portEXIT_CRITICAL(&s_puback_lock);
+
     strncpy(s_broker_uri, broker_uri, sizeof(s_broker_uri) - 1);
     strncpy(s_client_id, client_id, sizeof(s_client_id) - 1);
 
@@ -374,10 +381,13 @@ esp_err_t net_mqtt_set_cmd_handler(const char *cmd_topic, net_mqtt_cmd_cb_t cb)
 
 esp_err_t net_mqtt_publish(const char *topic, const char *payload)
 {
-    if (!net_mqtt_is_connected() || !s_mqtt_client || !topic || !payload) {
+    if (!topic || !payload) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!net_mqtt_is_connected() || !s_mqtt_client) {
         return ESP_ERR_INVALID_STATE;
     }
-    int msg_id = esp_mqtt_client_publish(s_mqtt_client, topic, payload, 0, 1, 0);
+    int msg_id = esp_mqtt_client_enqueue(s_mqtt_client, topic, payload, 0, 1, 0, true);
     return (msg_id >= 0) ? ESP_OK : ESP_FAIL;
 }
 
@@ -411,12 +421,12 @@ esp_err_t net_mqtt_publish_qos1_sync(const char *topic, const char *payload, uin
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* Drain any stale signal before arming a new in-flight message */
+    /* Drain any stale signal and reset ring before arming a new in-flight message */
     xSemaphoreTake(s_puback_sem, 0);
     portENTER_CRITICAL(&s_puback_lock);
-    s_pending_msg_id     = -1;
-    s_last_puback_msg_id = -1;
-    s_puback_result      = ESP_ERR_TIMEOUT;
+    s_pending_msg_id = -1;
+    net_mqtt_puback_ring_reset(&s_puback_ring);
+    s_puback_result  = ESP_ERR_TIMEOUT;
     portEXIT_CRITICAL(&s_puback_lock);
 
     int msg_id = esp_mqtt_client_publish(s_mqtt_client, topic, payload, 0, 1, 0);
@@ -427,10 +437,9 @@ esp_err_t net_mqtt_publish_qos1_sync(const char *topic, const char *payload, uin
 
     bool already_acked = false;
     portENTER_CRITICAL(&s_puback_lock);
-    if (s_last_puback_msg_id == msg_id) {
-        already_acked        = true;
-        s_last_puback_msg_id = -1;
-        s_puback_result      = ESP_OK;
+    if (net_mqtt_puback_ring_consume(&s_puback_ring, msg_id)) {
+        already_acked   = true;
+        s_puback_result = ESP_OK;
     } else {
         s_pending_msg_id = msg_id;
     }

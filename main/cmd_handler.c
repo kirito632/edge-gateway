@@ -25,13 +25,18 @@ static const char *TAG = "cmd_handler";
 #define POLL_INTERVAL_MAX_MS  GW_CFG_POLL_INTERVAL_MAX_MS
 #define RELAY_SLAVE_ADDR      0x01
 #define RELAY_REG_ADDR        0x0010
+#define CMD_QUEUE_DEPTH       16U
+#define CMD_TASK_STACK_BYTES  5120U
+#define CMD_TASK_PRIORITY     5
 
 typedef struct {
     char payload[384];
 } mqtt_cmd_msg_t;
 
-static QueueHandle_t     s_cmd_queue = NULL;
-static cmd_handler_ctx_t s_ctx       = {0};
+static QueueHandle_t     s_cmd_queue       = NULL;
+static TaskHandle_t      s_cmd_task_handle = NULL;
+static volatile bool     s_cmd_task_alive  = false;
+static cmd_handler_ctx_t s_ctx             = {0};
 
 static uint32_t current_poll_interval_ms(void)
 {
@@ -57,7 +62,7 @@ esp_err_t cmd_handler_init(const cmd_handler_ctx_t *ctx)
     }
     s_ctx = *ctx;
     if (!s_cmd_queue) {
-        s_cmd_queue = xQueueCreate(4, sizeof(mqtt_cmd_msg_t));
+        s_cmd_queue = xQueueCreate(CMD_QUEUE_DEPTH, sizeof(mqtt_cmd_msg_t));
         if (!s_cmd_queue) {
             return ESP_ERR_NO_MEM;
         }
@@ -85,13 +90,27 @@ void cmd_handler_publish_ack(const char *ack_json)
     if (!ack_json) {
         return;
     }
+    esp_err_t err = net_mqtt_publish(CONFIG_GATEWAY_MQTT_ACK_TOPIC, ack_json);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "[Core %d] CMD ACK QoS1 enqueued: %s", xPortGetCoreID(), ack_json);
+    } else {
+        ESP_LOGW(TAG, "[Core %d] CMD ACK enqueue failed (%s): %s",
+                 xPortGetCoreID(), esp_err_to_name(err), ack_json);
+    }
+}
+
+static void cmd_handler_publish_ack_sync(const char *ack_json)
+{
+    if (!ack_json) {
+        return;
+    }
     esp_err_t err = net_mqtt_publish_qos1_sync(CONFIG_GATEWAY_MQTT_ACK_TOPIC,
                                                ack_json,
                                                CONFIG_GATEWAY_MQTT_PUBACK_TIMEOUT_MS);
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "[Core %d] CMD ACK PUBACK OK: %s", xPortGetCoreID(), ack_json);
+        ESP_LOGI(TAG, "[Core %d] CMD ACK PUBACK OK (sync): %s", xPortGetCoreID(), ack_json);
     } else {
-        ESP_LOGW(TAG, "[Core %d] CMD ACK publish failed (%s): %s",
+        ESP_LOGW(TAG, "[Core %d] CMD ACK sync publish failed (%s): %s",
                  xPortGetCoreID(), esp_err_to_name(err), ack_json);
     }
 }
@@ -259,6 +278,7 @@ static void handle_single_command(const char *payload)
                                                 (double)(s_ctx.get_mqtt_live_stack_hwm_bytes ? s_ctx.get_mqtt_live_stack_hwm_bytes() : 0));
                         cJSON_AddNumberToObject(stack_hwm, "mqtt_upload",
                                                 (double)(s_ctx.get_mqtt_upload_stack_hwm_bytes ? s_ctx.get_mqtt_upload_stack_hwm_bytes() : 0));
+                        cJSON_AddNumberToObject(stack_hwm, "cmd_task", (double)cmd_handler_get_stack_hwm_bytes());
                         cJSON_AddNumberToObject(stack_hwm, "syslog_wr", (double)edge_syslog_get_task_stack_hwm_bytes());
 #if CONFIG_GATEWAY_UI_ENABLE
                         cJSON_AddNumberToObject(stack_hwm, "ui_ctrl", (double)gateway_ui_get_ctrl_stack_hwm_bytes());
@@ -333,7 +353,12 @@ static void handle_single_command(const char *payload)
 
     char *ack_str = cJSON_PrintUnformatted(ack);
     if (ack_str) {
-        cmd_handler_publish_ack(ack_str);
+        if (trigger_reboot || trigger_rollback) {
+            /* Terminal commands wait for Broker PUBACK before reboot/rollback */
+            cmd_handler_publish_ack_sync(ack_str);
+        } else {
+            cmd_handler_publish_ack(ack_str);
+        }
         cJSON_free(ack_str);
     }
     cJSON_Delete(ack);
@@ -353,11 +378,47 @@ static void handle_single_command(const char *payload)
     }
 }
 
-void cmd_handler_process_pending(void)
+static void cmd_task(void *arg)
 {
+    (void)arg;
+    ESP_ERROR_CHECK(esp_task_wdt_add(NULL));
+    ESP_LOGI(TAG, "cmd_task started on Core %d", xPortGetCoreID());
+
     mqtt_cmd_msg_t msg;
-    while (s_cmd_queue && xQueueReceive(s_cmd_queue, &msg, 0) == pdTRUE) {
+    while (1) {
         esp_task_wdt_reset();
-        handle_single_command(msg.payload);
+        s_cmd_task_alive = true;
+        if (xQueueReceive(s_cmd_queue, &msg, pdMS_TO_TICKS(500)) == pdTRUE) {
+            esp_task_wdt_reset();
+            handle_single_command(msg.payload);
+        }
     }
+}
+
+esp_err_t cmd_handler_start(void)
+{
+    if (!s_cmd_queue) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_cmd_task_handle) {
+        return ESP_OK;
+    }
+    if (xTaskCreatePinnedToCore(cmd_task, "cmd_task", CMD_TASK_STACK_BYTES, NULL,
+                                CMD_TASK_PRIORITY, &s_cmd_task_handle, 0) != pdPASS) {
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+bool cmd_handler_is_alive(void)
+{
+    return s_cmd_task_alive;
+}
+
+uint32_t cmd_handler_get_stack_hwm_bytes(void)
+{
+    if (!s_cmd_task_handle) {
+        return 0;
+    }
+    return (uint32_t)(uxTaskGetStackHighWaterMark(s_cmd_task_handle) * sizeof(StackType_t));
 }

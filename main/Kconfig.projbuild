@@ -150,11 +150,12 @@ menu "Edge Gateway Configuration"
             default 7
 
         config GATEWAY_SCREEN_SLEEP_SEC
-            int "Idle Screen Sleep Timeout (seconds)"
+            int "Idle Screen Sleep Timeout (seconds, 0 to disable)"
             default 10
-            range 5 300
+            range 0 300
             help
                 Turn off screen automatically after this many seconds of button inactivity.
+                Set to 0 to keep the screen always on (never sleep).
 
         config GATEWAY_LCD_PIXEL_CLOCK_MHZ
             int "ILI9341 SPI Pixel Clock (MHz)"
@@ -170,6 +171,54 @@ menu "Edge Gateway Configuration"
                 Allocate two LVGL partial draw buffers in DMA-capable internal RAM to overlap
                 rendering and SPI DMA transfers. Automatically falls back to single buffering
                 when contiguous internal DMA RAM is insufficient.
+
+        config GATEWAY_TOUCH_ENABLE
+            bool "Enable XPT2046 Resistive Touch Controller (SPI3)"
+            default n
+            help
+                Enable XPT2046 resistive touchscreen over dedicated SPI3 bus and register
+                an LVGL pointer input device for on-screen navigation buttons.
+
+        config GATEWAY_TOUCH_CLK_PIN
+            int "XPT2046 Touch T_CLK GPIO"
+            default 42
+            depends on GATEWAY_TOUCH_ENABLE
+
+        config GATEWAY_TOUCH_CS_PIN
+            int "XPT2046 Touch T_CS GPIO"
+            default 41
+            depends on GATEWAY_TOUCH_ENABLE
+
+        config GATEWAY_TOUCH_MOSI_PIN
+            int "XPT2046 Touch T_DIN (MOSI) GPIO"
+            default 40
+            depends on GATEWAY_TOUCH_ENABLE
+
+        config GATEWAY_TOUCH_MISO_PIN
+            int "XPT2046 Touch T_DO (MISO) GPIO"
+            default 13
+            depends on GATEWAY_TOUCH_ENABLE
+
+        config GATEWAY_TOUCH_IRQ_PIN
+            int "XPT2046 Touch T_IRQ GPIO (-1 to poll without IRQ)"
+            default 15
+            range -1 48
+            depends on GATEWAY_TOUCH_ENABLE
+
+        config GATEWAY_TOUCH_SWAP_XY
+            bool "Swap Touch X and Y Axes"
+            default n
+            depends on GATEWAY_TOUCH_ENABLE
+
+        config GATEWAY_TOUCH_MIRROR_X
+            bool "Mirror Touch X Axis"
+            default y
+            depends on GATEWAY_TOUCH_ENABLE
+
+        config GATEWAY_TOUCH_MIRROR_Y
+            bool "Mirror Touch Y Axis"
+            default y
+            depends on GATEWAY_TOUCH_ENABLE
 
     endmenu
 

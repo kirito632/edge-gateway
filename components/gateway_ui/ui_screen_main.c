@@ -88,6 +88,34 @@ static lv_obj_t *create_metric_card(lv_obj_t *parent, int y_pos,
     return card;
 }
 
+#if CONFIG_GATEWAY_TOUCH_ENABLE
+static void on_touch_btn_clicked(lv_event_t *e)
+{
+    uint32_t btn_bit = (uint32_t)(uintptr_t)lv_event_get_user_data(e);
+    ui_post_btn_event(btn_bit);
+}
+
+static void create_footer_btn(lv_obj_t *parent, int32_t x, int32_t w, const char *text, uint32_t btn_bit)
+{
+    lv_obj_t *btn = lv_button_create(parent);
+    lv_obj_set_size(btn, w, 22);
+    lv_obj_set_pos(btn, x, 295);
+    lv_obj_set_style_bg_color(btn, COL_TOPBAR, 0);
+    lv_obj_set_style_bg_color(btn, COL_CYAN, LV_STATE_PRESSED);
+    lv_obj_set_style_border_color(btn, COL_BORDER, 0);
+    lv_obj_set_style_border_width(btn, 1, 0);
+    lv_obj_set_style_radius(btn, 5, 0);
+    lv_obj_set_style_pad_all(btn, 0, 0);
+    lv_obj_add_event_cb(btn, on_touch_btn_clicked, LV_EVENT_CLICKED, (void *)(uintptr_t)btn_bit);
+
+    lv_obj_t *lbl = lv_label_create(btn);
+    lv_label_set_text(lbl, text);
+    lv_obj_center(lbl);
+    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(lbl, COL_TEXT_MAIN, 0);
+}
+#endif
+
 lv_obj_t *ui_screen_main_build(void)
 {
     s_scr_main = lv_obj_create(NULL);
@@ -149,12 +177,17 @@ lv_obj_t *ui_screen_main_build(void)
     lv_obj_set_style_text_font(s_lbl_ip_sleep, &lv_font_montserrat_12, 0);
     lv_obj_set_style_text_color(s_lbl_ip_sleep, COL_TEXT_MUTED, 0);
 
-    /* Bottom Footer Hint */
+    /* Bottom Footer Hint / Touch Buttons */
+#if CONFIG_GATEWAY_TOUCH_ENABLE
+    create_footer_btn(s_scr_main, 8,   108, "Syslog",     BTN_BIT_PAGE);
+    create_footer_btn(s_scr_main, 124, 108, "Net Off/On", BTN_BIT_NET);
+#else
     lv_obj_t *footer = lv_label_create(s_scr_main);
     lv_label_set_text(footer, "[P] Syslog    [N] Net Off/On");
     lv_obj_align(footer, LV_ALIGN_BOTTOM_MID, 0, -5);
     lv_obj_set_style_text_font(footer, &lv_font_montserrat_12, 0);
     lv_obj_set_style_text_color(footer, lv_color_hex(0x64748B), 0);
+#endif
 
     return s_scr_main;
 }
@@ -255,7 +288,12 @@ void ui_screen_main_refresh_locked(void)
 
     /* IP + Idle Sleep Countdown (dirty-checked) */
     const char *ip_str = (snap.ip_str[0] != '\0') ? snap.ip_str : "0.0.0.0";
-    snprintf(buf, sizeof(buf), "IP:%s  Sleep:%ds", ip_str, ui_get_sleep_remain_sec());
+    int sleep_rem = ui_get_sleep_remain_sec();
+    if (sleep_rem < 0) {
+        snprintf(buf, sizeof(buf), "IP:%s  Sleep:OFF", ip_str);
+    } else {
+        snprintf(buf, sizeof(buf), "IP:%s  Sleep:%ds", ip_str, sleep_rem);
+    }
     if (force || strcmp(buf, s_main_cache.ip_sleep_str) != 0) {
         lv_label_set_text(s_lbl_ip_sleep, buf);
         strncpy(s_main_cache.ip_sleep_str, buf, sizeof(s_main_cache.ip_sleep_str) - 1);

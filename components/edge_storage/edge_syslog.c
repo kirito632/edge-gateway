@@ -7,6 +7,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,14 +23,14 @@ typedef struct {
     char           msg[SYSLOG_ENTRY_SIZE - 12];
 } syslog_queue_item_t;
 
-static QueueHandle_t s_log_queue             = NULL;
-static TaskHandle_t  s_log_task              = NULL;
-static uint32_t      s_log_write_off         = 0;
-static uint32_t      s_log_valid_cnt         = 0;
-static uint32_t      s_log_next_seq          = 1;
-static bool          s_log_wrapped           = false;
-static uint32_t      s_log_drop_cnt          = 0;
-static volatile bool s_log_writer_busy       = false;
+static QueueHandle_t    s_log_queue     = NULL;
+static TaskHandle_t     s_log_task      = NULL;
+static uint32_t         s_log_write_off = 0;
+static _Atomic uint32_t s_log_valid_cnt = 0;
+static uint32_t         s_log_next_seq  = 1;
+static bool             s_log_wrapped   = false;
+static _Atomic uint32_t s_log_drop_cnt  = 0;
+static _Atomic uint32_t s_log_inflight  = 0;
 
 static void scan_syslog_partition(void)
 {
@@ -67,7 +68,7 @@ static void scan_syslog_partition(void)
     if (!has_any) {
         free(sector_buf);
         s_log_write_off = 0;
-        s_log_valid_cnt = 0;
+        atomic_store_explicit(&s_log_valid_cnt, 0U, memory_order_release);
         s_log_next_seq  = 1;
         s_log_wrapped   = false;
         return;
@@ -110,7 +111,7 @@ static void scan_syslog_partition(void)
     free(sector_buf);
 
     s_log_write_off = write_off;
-    s_log_valid_cnt = valid_cnt;
+    atomic_store_explicit(&s_log_valid_cnt, valid_cnt, memory_order_release);
     s_log_wrapped   = wrapped;
 }
 
@@ -124,7 +125,9 @@ static esp_err_t syslog_write_one_locked(const syslog_queue_item_t *item)
     if ((s_log_write_off % FLASH_SECTOR_SIZE) == 0) {
         if (s_log_wrapped) {
             uint32_t per_sector = FLASH_SECTOR_SIZE / SYSLOG_ENTRY_SIZE;
-            s_log_valid_cnt = (s_log_valid_cnt > per_sector) ? (s_log_valid_cnt - per_sector) : 0;
+            uint32_t cur_valid  = atomic_load_explicit(&s_log_valid_cnt, memory_order_relaxed);
+            uint32_t next_valid = (cur_valid > per_sector) ? (cur_valid - per_sector) : 0U;
+            atomic_store_explicit(&s_log_valid_cnt, next_valid, memory_order_release);
         }
         esp_err_t err = esp_partition_erase_range(log_part, s_log_write_off, FLASH_SECTOR_SIZE);
         if (err != ESP_OK) {
@@ -150,7 +153,7 @@ static esp_err_t syslog_write_one_locked(const syslog_queue_item_t *item)
             s_log_wrapped = true;
         }
         s_log_next_seq = (s_log_next_seq >= 0xFFFFFFFEU) ? 1U : (s_log_next_seq + 1U);
-        s_log_valid_cnt++;
+        atomic_fetch_add_explicit(&s_log_valid_cnt, 1U, memory_order_release);
     }
     return err;
 }
@@ -159,23 +162,25 @@ static void syslog_writer_task(void *arg)
 {
     (void)arg;
     (void)esp_task_wdt_add(NULL);
-    SemaphoreHandle_t flash_mutex = edge_storage_get_flash_mutex();
+    SemaphoreHandle_t syslog_mutex = edge_storage_get_syslog_mutex();
     syslog_queue_item_t item;
 
     for (;;) {
         if (xQueueReceive(s_log_queue, &item, pdMS_TO_TICKS(500)) == pdTRUE) {
-            s_log_writer_busy = true;
-            if (xSemaphoreTake(flash_mutex, portMAX_DELAY) == pdTRUE) {
+            if (xSemaphoreTake(syslog_mutex, portMAX_DELAY) == pdTRUE) {
                 (void)syslog_write_one_locked(&item);
+                atomic_fetch_sub_explicit(&s_log_inflight, 1U, memory_order_acq_rel);
                 for (uint32_t i = 1; i < SYSLOG_BATCH_MAX; i++) {
                     if (xQueueReceive(s_log_queue, &item, 0) != pdTRUE) {
                         break;
                     }
                     (void)syslog_write_one_locked(&item);
+                    atomic_fetch_sub_explicit(&s_log_inflight, 1U, memory_order_acq_rel);
                 }
-                xSemaphoreGive(flash_mutex);
+                xSemaphoreGive(syslog_mutex);
+            } else {
+                atomic_fetch_sub_explicit(&s_log_inflight, 1U, memory_order_acq_rel);
             }
-            s_log_writer_busy = false;
         }
         (void)esp_task_wdt_reset();
     }
@@ -194,8 +199,8 @@ esp_err_t edge_syslog_prepare_queue(void)
         while (xQueueReceive(s_log_queue, &stale, 0) == pdTRUE) {
         }
     }
-    s_log_drop_cnt    = 0;
-    s_log_writer_busy = false;
+    atomic_store_explicit(&s_log_drop_cnt, 0U, memory_order_relaxed);
+    atomic_store_explicit(&s_log_inflight, 0U, memory_order_release);
     return ESP_OK;
 }
 
@@ -215,7 +220,12 @@ esp_err_t edge_syslog_start(void)
 void edge_syslog_get_init_stats(uint32_t *out_write_off, uint32_t *out_valid_cnt)
 {
     if (out_write_off) *out_write_off = s_log_write_off;
-    if (out_valid_cnt) *out_valid_cnt = s_log_valid_cnt;
+    if (out_valid_cnt) *out_valid_cnt = atomic_load_explicit(&s_log_valid_cnt, memory_order_relaxed);
+}
+
+uint32_t edge_syslog_inflight_count(void)
+{
+    return atomic_load_explicit(&s_log_inflight, memory_order_acquire);
 }
 
 esp_err_t edge_syslog_write(gw_log_level_t level, const char *msg)
@@ -229,8 +239,11 @@ esp_err_t edge_syslog_write(gw_log_level_t level, const char *msg)
     strncpy(item.msg, msg, sizeof(item.msg) - 1);
     item.msg[sizeof(item.msg) - 1] = '\0';
 
+    /* Increment in-flight count BEFORE enqueueing so consumer on the other core can never underflow it */
+    atomic_fetch_add_explicit(&s_log_inflight, 1U, memory_order_acq_rel);
     if (xQueueSend(s_log_queue, &item, 0) != pdTRUE) {
-        s_log_drop_cnt++;
+        atomic_fetch_sub_explicit(&s_log_inflight, 1U, memory_order_acq_rel);
+        atomic_fetch_add_explicit(&s_log_drop_cnt, 1U, memory_order_relaxed);
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
@@ -238,30 +251,31 @@ esp_err_t edge_syslog_write(gw_log_level_t level, const char *msg)
 
 esp_err_t edge_syslog_flush(uint32_t timeout_ms)
 {
-    const esp_partition_t *log_part = edge_storage_get_log_part();
-    SemaphoreHandle_t flash_mutex   = edge_storage_get_flash_mutex();
-    if (!log_part || !s_log_queue || !flash_mutex) {
+    const esp_partition_t *log_part   = edge_storage_get_log_part();
+    SemaphoreHandle_t      syslog_mtx = edge_storage_get_syslog_mutex();
+    if (!log_part || !s_log_queue || !syslog_mtx) {
         return ESP_ERR_INVALID_STATE;
     }
 
     if (!s_log_task) {
         /* Host test environment without background FreeRTOS scheduler: drain directly */
-        xSemaphoreTake(flash_mutex, portMAX_DELAY);
+        xSemaphoreTake(syslog_mtx, portMAX_DELAY);
         syslog_queue_item_t item;
         esp_err_t err = ESP_OK;
         while (xQueueReceive(s_log_queue, &item, 0) == pdTRUE) {
             esp_err_t werr = syslog_write_one_locked(&item);
+            atomic_fetch_sub_explicit(&s_log_inflight, 1U, memory_order_acq_rel);
             if (werr != ESP_OK && err == ESP_OK) {
                 err = werr;
             }
         }
-        xSemaphoreGive(flash_mutex);
+        xSemaphoreGive(syslog_mtx);
         return err;
     }
 
     int64_t start_us   = esp_timer_get_time();
     int64_t timeout_us = (int64_t)timeout_ms * 1000LL;
-    while (uxQueueMessagesWaiting(s_log_queue) > 0 || s_log_writer_busy) {
+    while (atomic_load_explicit(&s_log_inflight, memory_order_acquire) > 0U) {
         if ((esp_timer_get_time() - start_us) >= timeout_us) {
             return ESP_ERR_TIMEOUT;
         }
@@ -272,7 +286,7 @@ esp_err_t edge_syslog_flush(uint32_t timeout_ms)
 
 uint32_t edge_syslog_drop_count(void)
 {
-    return s_log_drop_cnt;
+    return atomic_load_explicit(&s_log_drop_cnt, memory_order_acquire);
 }
 
 esp_err_t edge_syslog_writef(gw_log_level_t level, const char *fmt, ...)
@@ -288,30 +302,26 @@ esp_err_t edge_syslog_writef(gw_log_level_t level, const char *fmt, ...)
 
 uint32_t edge_syslog_count(void)
 {
-    SemaphoreHandle_t flash_mutex = edge_storage_get_flash_mutex();
-    if (!flash_mutex) return 0;
-    xSemaphoreTake(flash_mutex, portMAX_DELAY);
-    uint32_t cnt = s_log_valid_cnt;
-    xSemaphoreGive(flash_mutex);
-    return cnt;
+    if (!edge_storage_get_syslog_mutex()) return 0;
+    return atomic_load_explicit(&s_log_valid_cnt, memory_order_acquire);
 }
 
 size_t edge_syslog_read_reverse(uint32_t skip_newest,
                                 edge_syslog_record_t *out_records,
                                 size_t max_count)
 {
-    const esp_partition_t *log_part = edge_storage_get_log_part();
-    SemaphoreHandle_t flash_mutex   = edge_storage_get_flash_mutex();
-    if (!out_records || max_count == 0 || !log_part || !flash_mutex) {
+    const esp_partition_t *log_part   = edge_storage_get_log_part();
+    SemaphoreHandle_t      syslog_mtx = edge_storage_get_syslog_mutex();
+    if (!out_records || max_count == 0 || !log_part || !syslog_mtx) {
         return 0;
     }
 
-    xSemaphoreTake(flash_mutex, portMAX_DELAY);
+    xSemaphoreTake(syslog_mtx, portMAX_DELAY);
 
     uint32_t total_slots = log_part->size / SYSLOG_ENTRY_SIZE;
     uint32_t max_steps   = s_log_wrapped ? total_slots : (s_log_write_off / SYSLOG_ENTRY_SIZE);
     if (max_steps == 0 || skip_newest >= max_steps) {
-        xSemaphoreGive(flash_mutex);
+        xSemaphoreGive(syslog_mtx);
         return 0;
     }
 
@@ -356,7 +366,7 @@ size_t edge_syslog_read_reverse(uint32_t skip_newest,
         out_idx++;
     }
 
-    xSemaphoreGive(flash_mutex);
+    xSemaphoreGive(syslog_mtx);
     return out_idx;
 }
 

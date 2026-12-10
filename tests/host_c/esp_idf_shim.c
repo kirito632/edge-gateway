@@ -31,6 +31,7 @@ static bool     s_ota_pending_verify = false;
 static uint8_t  s_uart_rx_buf[256];
 static size_t   s_uart_rx_len        = 0;
 static size_t   s_uart_rx_pos        = 0;
+static uint32_t s_uart_tx_count      = 0;
 
 static const esp_partition_t s_ota_running_part = {
     .type    = ESP_PARTITION_TYPE_APP,
@@ -524,6 +525,7 @@ int uart_write_bytes(uart_port_t uart_num, const void *src, size_t size)
 {
     (void)uart_num;
     (void)src;
+    s_uart_tx_count++;
     return (int)size;
 }
 
@@ -559,6 +561,18 @@ void shim_uart_set_rx(const uint8_t *data, size_t len)
     memcpy(s_uart_rx_buf, data, s_uart_rx_len);
 }
 
+uint32_t shim_uart_tx_count(void)
+{
+    return s_uart_tx_count;
+}
+
+void shim_uart_reset(void)
+{
+    s_uart_rx_len   = 0;
+    s_uart_rx_pos   = 0;
+    s_uart_tx_count = 0;
+}
+
 void shim_reset_all(void)
 {
     memset(s_cache_mem, 0xFF, sizeof(s_cache_mem));
@@ -573,6 +587,7 @@ void shim_reset_all(void)
     s_ota_pending_verify = false;
     s_uart_rx_len        = 0;
     s_uart_rx_pos        = 0;
+    s_uart_tx_count      = 0;
 }
 
 void shim_set_time_ms(uint32_t ms)

@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "edge_storage.h"
 #include "esp_err.h"
 #include "esp_lvgl_port.h"
 #include "freertos/FreeRTOS.h"
@@ -26,6 +27,7 @@ extern "C" {
 #define BTN_BIT_PAGE           (1U << 1)
 #define BTN_BIT_UP             (1U << 2)
 #define BTN_BIT_DOWN           (1U << 3)
+#define BTN_BIT_TOUCH_WAKE     (1U << 4)
 
 typedef enum {
     UI_PAGE_MAIN = 0,
@@ -47,23 +49,33 @@ typedef enum {
 #define COL_AMBER      lv_color_hex(0xF59E0B)
 #define COL_RED        lv_color_hex(0xEF4444)
 
-/* BSP layer (ui_bsp.c) */
+/* BSP layer (ui_bsp.c / ui_touch_xpt2046.c) */
 esp_err_t ui_bsp_display_init(lv_display_t **out_disp);
 void ui_bsp_set_backlight(bool on);
 esp_err_t ui_bsp_panel_disp_on_off(bool on);
 void ui_bsp_buttons_init(TaskHandle_t notify_task);
 bool ui_bsp_debounce_accept(int64_t now_us, int64_t *last_trigger_us);
+esp_err_t ui_touch_xpt2046_init(lv_display_t *disp);
 
 /* Screen modules (ui_screen_main.c / ui_screen_syslog.c) */
 lv_obj_t *ui_screen_main_build(void);
 void ui_screen_main_refresh_locked(void);
 
+typedef struct {
+    uint32_t             total;
+    uint32_t             offset;
+    size_t               count;
+    edge_syslog_record_t recs[SYSLOG_PAGE_ROWS];
+} ui_syslog_snapshot_t;
+
 lv_obj_t *ui_screen_syslog_build(void);
-void ui_screen_syslog_refresh_locked(uint32_t *syslog_offset);
+void ui_screen_syslog_fetch_snapshot(uint32_t *syslog_offset, ui_syslog_snapshot_t *out);
+void ui_screen_syslog_render_locked(const ui_syslog_snapshot_t *snap);
 
 /* Shared coordinator helpers (gateway_ui.c) */
 void ui_get_state_snapshot(gateway_ui_state_t *out);
 int ui_get_sleep_remain_sec(void);
+void ui_post_btn_event(uint32_t btn_bit);
 
 #ifdef __cplusplus
 }

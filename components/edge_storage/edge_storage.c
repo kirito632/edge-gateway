@@ -7,6 +7,7 @@
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,27 +18,33 @@ static const char *TAG = "edge_storage";
 #define NVS_NS_SYS      "gw_sys"
 #define NVS_KEY_BOOT_ID "boot_id"
 
-static const esp_partition_t *s_cache_part = NULL;
-static const esp_partition_t *s_log_part   = NULL;
-static SemaphoreHandle_t s_flash_mutex     = NULL;
+static const esp_partition_t *s_cache_part  = NULL;
+static const esp_partition_t *s_log_part    = NULL;
+static SemaphoreHandle_t      s_cache_mutex = NULL;
+static SemaphoreHandle_t      s_syslog_mutex = NULL;
 
-static uint32_t s_cache_write_off     = 0;
-static uint32_t s_cache_read_off      = 0;
-static uint32_t s_cache_pending_cnt   = 0;
-static uint32_t s_cache_next_seq      = 1;
-static uint32_t s_cache_total_pushed    = 0;
-static uint32_t s_cache_total_drained   = 0;
-static uint32_t s_cache_corrupt_cnt     = 0;
-static bool     s_cache_v3_active       = false;
-static uint32_t s_cache_last_scan_bytes = 0;
-static uint32_t s_cache_last_scan_us    = 0;
+static uint32_t         s_cache_write_off     = 0;
+static uint32_t         s_cache_read_off      = 0;
+static _Atomic uint32_t s_cache_pending_cnt   = 0;
+static uint32_t         s_cache_next_seq      = 1;
+static _Atomic uint32_t s_cache_total_pushed  = 0;
+static _Atomic uint32_t s_cache_total_drained = 0;
+static _Atomic uint32_t s_cache_corrupt_cnt   = 0;
+static _Atomic bool     s_cache_v3_active     = false;
+static uint32_t         s_cache_last_scan_bytes = 0;
+static uint32_t         s_cache_last_scan_us    = 0;
 
 static uint32_t s_boot_id = 0;
 static bool     s_ota_pending_verify = false;
 
-SemaphoreHandle_t edge_storage_get_flash_mutex(void)
+SemaphoreHandle_t edge_storage_get_cache_mutex(void)
 {
-    return s_flash_mutex;
+    return s_cache_mutex;
+}
+
+SemaphoreHandle_t edge_storage_get_syslog_mutex(void)
+{
+    return s_syslog_mutex;
 }
 
 const esp_partition_t *edge_storage_get_log_part(void)
@@ -75,10 +82,10 @@ static void init_persistent_boot_id(void)
 
 void edge_storage_set_ota_pending_verify(bool pending)
 {
-    if (s_flash_mutex) {
-        xSemaphoreTake(s_flash_mutex, portMAX_DELAY);
+    if (s_cache_mutex) {
+        xSemaphoreTake(s_cache_mutex, portMAX_DELAY);
         s_ota_pending_verify = pending;
-        xSemaphoreGive(s_flash_mutex);
+        xSemaphoreGive(s_cache_mutex);
     } else {
         s_ota_pending_verify = pending;
     }
@@ -219,9 +226,9 @@ static void scan_cache_partition(void)
 
         s_cache_write_off       = slot0_dirty ? (FLASH_SECTOR_SIZE % s_cache_part->size) : 0U;
         s_cache_read_off        = s_cache_write_off;
-        s_cache_pending_cnt     = 0;
+        atomic_store_explicit(&s_cache_pending_cnt, 0U, memory_order_release);
         s_cache_next_seq        = 1;
-        s_cache_v3_active       = !pending_verify;
+        atomic_store_explicit(&s_cache_v3_active, !pending_verify, memory_order_release);
         s_cache_last_scan_bytes = scan_bytes;
         s_cache_last_scan_us    = (uint32_t)(esp_timer_get_time() - t_start);
         return;
@@ -307,19 +314,22 @@ static void scan_cache_partition(void)
 
     s_cache_write_off   = write_off;
     s_cache_next_seq    = next_seq;
-    s_cache_pending_cnt = pending_count;
+    atomic_store_explicit(&s_cache_pending_cnt, pending_count, memory_order_release);
     s_cache_read_off    = (pending_count > 0) ? read_off : write_off;
 
     if (pending_count == 0) {
-        s_cache_v3_active = !pending_verify;
-        if (s_cache_v3_active && tail_slot_sz == CACHE_ENTRY_SIZE &&
+        bool v3_active = !pending_verify;
+        atomic_store_explicit(&s_cache_v3_active, v3_active, memory_order_release);
+        if (v3_active && tail_slot_sz == CACHE_ENTRY_SIZE &&
             (s_cache_write_off % FLASH_SECTOR_SIZE) != 0) {
             s_cache_write_off = (((s_cache_write_off / FLASH_SECTOR_SIZE) + 1U) * FLASH_SECTOR_SIZE) %
                                 s_cache_part->size;
             s_cache_read_off = s_cache_write_off;
         }
     } else {
-        s_cache_v3_active = (!has_v2_valid && !pending_verify && tail_slot_sz == CACHE_V3_ENTRY_SIZE);
+        atomic_store_explicit(&s_cache_v3_active,
+                              (!has_v2_valid && !pending_verify && tail_slot_sz == CACHE_V3_ENTRY_SIZE),
+                              memory_order_release);
     }
 
     s_cache_last_scan_bytes = scan_bytes;
@@ -342,9 +352,15 @@ esp_err_t edge_storage_init(void)
         return nvs_ret;
     }
 
-    if (!s_flash_mutex) {
-        s_flash_mutex = xSemaphoreCreateMutex();
-        if (!s_flash_mutex) {
+    if (!s_cache_mutex) {
+        s_cache_mutex = xSemaphoreCreateMutex();
+        if (!s_cache_mutex) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    if (!s_syslog_mutex) {
+        s_syslog_mutex = xSemaphoreCreateMutex();
+        if (!s_syslog_mutex) {
             return ESP_ERR_NO_MEM;
         }
     }
@@ -377,7 +393,8 @@ esp_err_t edge_storage_init(void)
     ESP_LOGI(TAG, "Storage ready: boot_id=%lu cache(w=%lu, r=%lu, pending=%lu, next_seq=%lu) syslog(w=%lu, cnt=%lu)",
              (unsigned long)s_boot_id,
              (unsigned long)s_cache_write_off, (unsigned long)s_cache_read_off,
-             (unsigned long)s_cache_pending_cnt, (unsigned long)s_cache_next_seq,
+             (unsigned long)atomic_load_explicit(&s_cache_pending_cnt, memory_order_relaxed),
+             (unsigned long)s_cache_next_seq,
              (unsigned long)log_w, (unsigned long)log_cnt);
     return ESP_OK;
 }
@@ -393,7 +410,8 @@ static esp_err_t prepare_cache_write_slot_locked(uint32_t slot_size, bool *out_w
         s_cache_write_off = 0;
     }
 
-    bool was_empty = (s_cache_pending_cnt == 0);
+    uint32_t pending = atomic_load_explicit(&s_cache_pending_cnt, memory_order_relaxed);
+    bool was_empty = (pending == 0U);
     *out_was_empty = was_empty;
 
     if ((s_cache_write_off % FLASH_SECTOR_SIZE) != 0) {
@@ -411,7 +429,8 @@ static esp_err_t prepare_cache_write_slot_locked(uint32_t slot_size, bool *out_w
             s_cache_read_off >= s_cache_write_off &&
             s_cache_read_off < s_cache_write_off + FLASH_SECTOR_SIZE) {
             uint32_t dropped = (s_cache_write_off + FLASH_SECTOR_SIZE - s_cache_read_off) / slot_size;
-            s_cache_pending_cnt = (s_cache_pending_cnt > dropped) ? (s_cache_pending_cnt - dropped) : 0;
+            uint32_t next_pending = (pending > dropped) ? (pending - dropped) : 0U;
+            atomic_store_explicit(&s_cache_pending_cnt, next_pending, memory_order_release);
             s_cache_read_off = s_cache_write_off + FLASH_SECTOR_SIZE;
             if (s_cache_read_off >= s_cache_part->size) {
                 s_cache_read_off = 0;
@@ -463,8 +482,8 @@ static esp_err_t cache_push_v2_locked(const char *json, size_t len)
             s_cache_write_off = 0;
         }
         s_cache_next_seq = (s_cache_next_seq >= 0xFFFFFFFEU) ? 1U : (s_cache_next_seq + 1U);
-        s_cache_pending_cnt++;
-        s_cache_total_pushed++;
+        atomic_fetch_add_explicit(&s_cache_pending_cnt, 1U, memory_order_release);
+        atomic_fetch_add_explicit(&s_cache_total_pushed, 1U, memory_order_relaxed);
     }
     return err;
 }
@@ -498,8 +517,8 @@ static esp_err_t cache_push_v3_locked(const edge_telemetry_record_t *rec)
             s_cache_write_off = 0;
         }
         s_cache_next_seq = (s_cache_next_seq >= 0xFFFFFFFEU) ? 1U : (s_cache_next_seq + 1U);
-        s_cache_pending_cnt++;
-        s_cache_total_pushed++;
+        atomic_fetch_add_explicit(&s_cache_pending_cnt, 1U, memory_order_release);
+        atomic_fetch_add_explicit(&s_cache_total_pushed, 1U, memory_order_relaxed);
     }
     return err;
 }
@@ -510,32 +529,36 @@ esp_err_t edge_cache_push(const char *json, size_t len)
         return ESP_ERR_INVALID_ARG;
     }
 
-    xSemaphoreTake(s_flash_mutex, portMAX_DELAY);
+    xSemaphoreTake(s_cache_mutex, portMAX_DELAY);
     esp_err_t err = cache_push_v2_locked(json, len);
-    xSemaphoreGive(s_flash_mutex);
+    xSemaphoreGive(s_cache_mutex);
     return err;
 }
 
 esp_err_t edge_cache_push_record(const edge_telemetry_record_t *rec)
 {
-    if (!rec || !s_cache_part || !s_flash_mutex) {
+    if (!rec || !s_cache_part || !s_cache_mutex) {
         return ESP_ERR_INVALID_ARG;
     }
 
-    xSemaphoreTake(s_flash_mutex, portMAX_DELAY);
+    xSemaphoreTake(s_cache_mutex, portMAX_DELAY);
 
     /* Upgrade to v3 at sector boundary once v2 is drained and firmware is confirmed valid */
-    if (!s_cache_v3_active && s_cache_pending_cnt == 0 && !s_ota_pending_verify) {
+    bool v3_active = atomic_load_explicit(&s_cache_v3_active, memory_order_relaxed);
+    if (!v3_active &&
+        atomic_load_explicit(&s_cache_pending_cnt, memory_order_relaxed) == 0U &&
+        !s_ota_pending_verify) {
         if ((s_cache_write_off % FLASH_SECTOR_SIZE) != 0) {
             s_cache_write_off = (((s_cache_write_off / FLASH_SECTOR_SIZE) + 1U) * FLASH_SECTOR_SIZE) %
                                 s_cache_part->size;
             s_cache_read_off = s_cache_write_off;
         }
-        s_cache_v3_active = true;
+        v3_active = true;
+        atomic_store_explicit(&s_cache_v3_active, true, memory_order_release);
     }
 
     esp_err_t err;
-    if (!s_cache_v3_active) {
+    if (!v3_active) {
         char json[sizeof(((cache_entry_t *)0)->payload)];
         int n = snprintf(json, sizeof(json),
                          "{\"boot\":%lu,\"seq\":%lu,\"temp\":%.1f,\"humi\":%.1f,"
@@ -549,7 +572,7 @@ esp_err_t edge_cache_push_record(const edge_telemetry_record_t *rec)
                          (unsigned long)rec->timestamp_ms,
                          (unsigned)rec->quality_mask);
         if (n <= 0 || (size_t)n >= sizeof(json)) {
-            xSemaphoreGive(s_flash_mutex);
+            xSemaphoreGive(s_cache_mutex);
             return ESP_ERR_INVALID_SIZE;
         }
         err = cache_push_v2_locked(json, (size_t)n);
@@ -557,48 +580,33 @@ esp_err_t edge_cache_push_record(const edge_telemetry_record_t *rec)
         err = cache_push_v3_locked(rec);
     }
 
-    xSemaphoreGive(s_flash_mutex);
+    xSemaphoreGive(s_cache_mutex);
     return err;
 }
 
 bool edge_cache_has_data(void)
 {
-    xSemaphoreTake(s_flash_mutex, portMAX_DELAY);
-    bool has = (s_cache_pending_cnt > 0);
-    xSemaphoreGive(s_flash_mutex);
-    return has;
+    return atomic_load_explicit(&s_cache_pending_cnt, memory_order_acquire) > 0U;
 }
 
 uint32_t edge_cache_pending_count(void)
 {
-    xSemaphoreTake(s_flash_mutex, portMAX_DELAY);
-    uint32_t cnt = s_cache_pending_cnt;
-    xSemaphoreGive(s_flash_mutex);
-    return cnt;
+    return atomic_load_explicit(&s_cache_pending_cnt, memory_order_acquire);
 }
 
 uint32_t edge_cache_total_pushed(void)
 {
-    xSemaphoreTake(s_flash_mutex, portMAX_DELAY);
-    uint32_t cnt = s_cache_total_pushed;
-    xSemaphoreGive(s_flash_mutex);
-    return cnt;
+    return atomic_load_explicit(&s_cache_total_pushed, memory_order_acquire);
 }
 
 uint32_t edge_cache_total_drained(void)
 {
-    xSemaphoreTake(s_flash_mutex, portMAX_DELAY);
-    uint32_t cnt = s_cache_total_drained;
-    xSemaphoreGive(s_flash_mutex);
-    return cnt;
+    return atomic_load_explicit(&s_cache_total_drained, memory_order_acquire);
 }
 
 uint32_t edge_cache_corrupt_count(void)
 {
-    xSemaphoreTake(s_flash_mutex, portMAX_DELAY);
-    uint32_t cnt = s_cache_corrupt_cnt;
-    xSemaphoreGive(s_flash_mutex);
-    return cnt;
+    return atomic_load_explicit(&s_cache_corrupt_cnt, memory_order_acquire);
 }
 
 static void invalidate_corrupt_cache_slot(uint32_t slot_off)
@@ -609,26 +617,36 @@ static void invalidate_corrupt_cache_slot(uint32_t slot_off)
         ESP_LOGE(TAG, "Failed to invalidate corrupt cache slot at off=%lu (%s)",
                  (unsigned long)slot_off, esp_err_to_name(werr));
     }
-    s_cache_corrupt_cnt++;
+    atomic_fetch_add_explicit(&s_cache_corrupt_cnt, 1U, memory_order_relaxed);
+}
+
+static void decrement_cache_pending_locked(void)
+{
+    uint32_t cur = atomic_load_explicit(&s_cache_pending_cnt, memory_order_relaxed);
+    if (cur > 0U) {
+        atomic_store_explicit(&s_cache_pending_cnt, cur - 1U, memory_order_release);
+    }
 }
 
 esp_err_t edge_cache_peek(char *out_json, size_t max_len, size_t *out_len)
 {
     if (!out_json || !out_len) return ESP_ERR_INVALID_ARG;
 
-    xSemaphoreTake(s_flash_mutex, portMAX_DELAY);
-    if (s_cache_pending_cnt == 0) {
-        xSemaphoreGive(s_flash_mutex);
+    xSemaphoreTake(s_cache_mutex, portMAX_DELAY);
+    if (atomic_load_explicit(&s_cache_pending_cnt, memory_order_relaxed) == 0U) {
+        xSemaphoreGive(s_cache_mutex);
         return ESP_ERR_NOT_FOUND;
     }
 
     uint32_t max_slots = s_cache_part->size / CACHE_ENTRY_SIZE;
     cache_entry_t entry;
 
-    for (uint32_t step = 0; step < max_slots && s_cache_pending_cnt > 0; step++) {
+    for (uint32_t step = 0;
+         step < max_slots && atomic_load_explicit(&s_cache_pending_cnt, memory_order_relaxed) > 0U;
+         step++) {
         esp_err_t err = esp_partition_read(s_cache_part, s_cache_read_off, &entry, sizeof(entry));
         if (err != ESP_OK) {
-            xSemaphoreGive(s_flash_mutex);
+            xSemaphoreGive(s_cache_mutex);
             return err;
         }
 
@@ -644,13 +662,13 @@ esp_err_t edge_cache_peek(char *out_json, size_t max_len, size_t *out_len)
                 invalidate_corrupt_cache_slot(s_cache_read_off);
             }
             s_cache_read_off = (s_cache_read_off + CACHE_ENTRY_SIZE) % s_cache_part->size;
-            if (s_cache_pending_cnt > 0) s_cache_pending_cnt--;
-            xSemaphoreGive(s_flash_mutex);
+            decrement_cache_pending_locked();
+            xSemaphoreGive(s_cache_mutex);
             return ESP_ERR_INVALID_STATE;
         }
 
         if (entry.data_len >= max_len) {
-            xSemaphoreGive(s_flash_mutex);
+            xSemaphoreGive(s_cache_mutex);
             return ESP_ERR_INVALID_SIZE;
         }
 
@@ -658,8 +676,8 @@ esp_err_t edge_cache_peek(char *out_json, size_t max_len, size_t *out_len)
         if (calc_crc != entry.crc32) {
             invalidate_corrupt_cache_slot(s_cache_read_off);
             s_cache_read_off = (s_cache_read_off + CACHE_ENTRY_SIZE) % s_cache_part->size;
-            if (s_cache_pending_cnt > 0) s_cache_pending_cnt--;
-            xSemaphoreGive(s_flash_mutex);
+            decrement_cache_pending_locked();
+            xSemaphoreGive(s_cache_mutex);
             return ESP_ERR_INVALID_CRC;
         }
 
@@ -667,20 +685,20 @@ esp_err_t edge_cache_peek(char *out_json, size_t max_len, size_t *out_len)
         out_json[entry.data_len] = '\0';
         *out_len = entry.data_len;
 
-        xSemaphoreGive(s_flash_mutex);
+        xSemaphoreGive(s_cache_mutex);
         return ESP_OK;
     }
 
-    s_cache_pending_cnt = 0;
-    xSemaphoreGive(s_flash_mutex);
+    atomic_store_explicit(&s_cache_pending_cnt, 0U, memory_order_release);
+    xSemaphoreGive(s_cache_mutex);
     return ESP_ERR_NOT_FOUND;
 }
 
 esp_err_t edge_cache_ack(void)
 {
-    xSemaphoreTake(s_flash_mutex, portMAX_DELAY);
-    if (s_cache_pending_cnt == 0) {
-        xSemaphoreGive(s_flash_mutex);
+    xSemaphoreTake(s_cache_mutex, portMAX_DELAY);
+    if (atomic_load_explicit(&s_cache_pending_cnt, memory_order_relaxed) == 0U) {
+        xSemaphoreGive(s_cache_mutex);
         return ESP_ERR_NOT_FOUND;
     }
 
@@ -691,12 +709,10 @@ esp_err_t edge_cache_ack(void)
                  (unsigned long)s_cache_read_off, esp_err_to_name(err));
     }
     s_cache_read_off = (s_cache_read_off + CACHE_ENTRY_SIZE) % s_cache_part->size;
-    if (s_cache_pending_cnt > 0) {
-        s_cache_pending_cnt--;
-    }
-    s_cache_total_drained++;
+    decrement_cache_pending_locked();
+    atomic_fetch_add_explicit(&s_cache_total_drained, 1U, memory_order_relaxed);
 
-    xSemaphoreGive(s_flash_mutex);
+    xSemaphoreGive(s_cache_mutex);
     return err;
 }
 
@@ -707,13 +723,13 @@ esp_err_t edge_cache_peek_batch(edge_telemetry_record_t *out_recs, size_t max_co
     }
     *out_count = 0;
 
-    xSemaphoreTake(s_flash_mutex, portMAX_DELAY);
-    if (s_cache_pending_cnt == 0) {
-        xSemaphoreGive(s_flash_mutex);
+    xSemaphoreTake(s_cache_mutex, portMAX_DELAY);
+    if (atomic_load_explicit(&s_cache_pending_cnt, memory_order_relaxed) == 0U) {
+        xSemaphoreGive(s_cache_mutex);
         return ESP_ERR_NOT_FOUND;
     }
-    if (!s_cache_v3_active) {
-        xSemaphoreGive(s_flash_mutex);
+    if (!atomic_load_explicit(&s_cache_v3_active, memory_order_relaxed)) {
+        xSemaphoreGive(s_cache_mutex);
         return ESP_ERR_NOT_SUPPORTED;
     }
 
@@ -722,7 +738,10 @@ esp_err_t edge_cache_peek_batch(edge_telemetry_record_t *out_recs, size_t max_co
     size_t   collected = 0;
     cache_entry_v3_t entry;
 
-    for (uint32_t step = 0; step < max_slots && collected < max_count && s_cache_pending_cnt > 0; step++) {
+    for (uint32_t step = 0;
+         step < max_slots && collected < max_count &&
+         atomic_load_explicit(&s_cache_pending_cnt, memory_order_relaxed) > 0U;
+         step++) {
         esp_err_t err = esp_partition_read(s_cache_part, off, &entry, sizeof(entry));
         if (err != ESP_OK) {
             break;
@@ -737,7 +756,7 @@ esp_err_t edge_cache_peek_batch(edge_telemetry_record_t *out_recs, size_t max_co
         if (entry.magic != CACHE_V3_MAGIC_VALID) {
             if (collected == 0) {
                 s_cache_read_off = (off + CACHE_V3_ENTRY_SIZE) % s_cache_part->size;
-                if (s_cache_pending_cnt > 0) s_cache_pending_cnt--;
+                decrement_cache_pending_locked();
                 off = s_cache_read_off;
                 continue;
             }
@@ -745,7 +764,7 @@ esp_err_t edge_cache_peek_batch(edge_telemetry_record_t *out_recs, size_t max_co
         }
         if (edge_cache_v3_crc(&entry) != entry.crc32) {
             invalidate_corrupt_cache_slot(off);
-            if (s_cache_pending_cnt > 0) s_cache_pending_cnt--;
+            decrement_cache_pending_locked();
             off = (off + CACHE_V3_ENTRY_SIZE) % s_cache_part->size;
             if (collected == 0) {
                 s_cache_read_off = off;
@@ -759,7 +778,7 @@ esp_err_t edge_cache_peek_batch(edge_telemetry_record_t *out_recs, size_t max_co
     }
 
     *out_count = collected;
-    xSemaphoreGive(s_flash_mutex);
+    xSemaphoreGive(s_cache_mutex);
     return (collected > 0) ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
 
@@ -769,21 +788,25 @@ esp_err_t edge_cache_ack_n(size_t count)
         return ESP_OK;
     }
 
-    xSemaphoreTake(s_flash_mutex, portMAX_DELAY);
-    if (s_cache_pending_cnt == 0) {
-        xSemaphoreGive(s_flash_mutex);
+    xSemaphoreTake(s_cache_mutex, portMAX_DELAY);
+    if (atomic_load_explicit(&s_cache_pending_cnt, memory_order_relaxed) == 0U) {
+        xSemaphoreGive(s_cache_mutex);
         return ESP_ERR_NOT_FOUND;
     }
 
-    uint32_t slot_sz   = s_cache_v3_active ? CACHE_V3_ENTRY_SIZE : CACHE_ENTRY_SIZE;
-    uint32_t sent_val  = s_cache_v3_active ? CACHE_V3_MAGIC_SENT : CACHE_MAGIC_SENT;
-    uint32_t valid_val = s_cache_v3_active ? CACHE_V3_MAGIC_VALID : CACHE_MAGIC_VALID;
+    bool     v3_active = atomic_load_explicit(&s_cache_v3_active, memory_order_relaxed);
+    uint32_t slot_sz   = v3_active ? CACHE_V3_ENTRY_SIZE : CACHE_ENTRY_SIZE;
+    uint32_t sent_val  = v3_active ? CACHE_V3_MAGIC_SENT : CACHE_MAGIC_SENT;
+    uint32_t valid_val = v3_active ? CACHE_V3_MAGIC_VALID : CACHE_MAGIC_VALID;
     uint32_t max_slots = s_cache_part->size / slot_sz;
 
     size_t acked = 0;
     esp_err_t last_err = ESP_OK;
 
-    for (uint32_t step = 0; step < max_slots && acked < count && s_cache_pending_cnt > 0; step++) {
+    for (uint32_t step = 0;
+         step < max_slots && acked < count &&
+         atomic_load_explicit(&s_cache_pending_cnt, memory_order_relaxed) > 0U;
+         step++) {
         uint32_t magic = 0;
         esp_err_t rerr = esp_partition_read(s_cache_part, s_cache_read_off, &magic, sizeof(magic));
         if (rerr != ESP_OK) {
@@ -796,7 +819,7 @@ esp_err_t edge_cache_ack_n(size_t count)
         }
         if (magic != valid_val) {
             s_cache_read_off = (s_cache_read_off + slot_sz) % s_cache_part->size;
-            if (s_cache_pending_cnt > 0) s_cache_pending_cnt--;
+            decrement_cache_pending_locked();
             continue;
         }
 
@@ -807,24 +830,18 @@ esp_err_t edge_cache_ack_n(size_t count)
             last_err = werr;
         }
         s_cache_read_off = (s_cache_read_off + slot_sz) % s_cache_part->size;
-        if (s_cache_pending_cnt > 0) {
-            s_cache_pending_cnt--;
-        }
-        s_cache_total_drained++;
+        decrement_cache_pending_locked();
+        atomic_fetch_add_explicit(&s_cache_total_drained, 1U, memory_order_relaxed);
         acked++;
     }
 
-    xSemaphoreGive(s_flash_mutex);
+    xSemaphoreGive(s_cache_mutex);
     return last_err;
 }
 
 bool edge_cache_is_v3_active(void)
 {
-    if (!s_flash_mutex) return false;
-    xSemaphoreTake(s_flash_mutex, portMAX_DELAY);
-    bool active = s_cache_v3_active;
-    xSemaphoreGive(s_flash_mutex);
-    return active;
+    return atomic_load_explicit(&s_cache_v3_active, memory_order_acquire);
 }
 
 uint32_t edge_cache_last_scan_bytes(void)

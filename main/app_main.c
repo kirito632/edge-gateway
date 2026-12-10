@@ -142,6 +142,7 @@ void app_main(void)
         .is_sensor_alive      = telemetry_service_is_sensor_alive,
         .is_mqtt_live_alive   = telemetry_service_is_mqtt_live_alive,
         .is_mqtt_upload_alive = telemetry_service_is_mqtt_upload_alive,
+        .is_cmd_alive         = cmd_handler_is_alive,
         .publish_ack          = cmd_handler_publish_ack,
     };
     ESP_ERROR_CHECK(ota_self_test_init(&ota_ctx));
@@ -172,7 +173,8 @@ void app_main(void)
     ESP_ERROR_CHECK(gateway_ui_init());
 #endif
 
+    ESP_ERROR_CHECK(cmd_handler_start());
     ESP_ERROR_CHECK(telemetry_service_start());
 
-    ESP_LOGI(TAG, "All gateway tasks started (Core 1: sensor/UI, Core 0: Wi-Fi/MQTT live+history/Flash)");
+    ESP_LOGI(TAG, "All gateway tasks started (Core 1: sensor/UI, Core 0: Wi-Fi/MQTT cmd+live+history/Flash)");
 }

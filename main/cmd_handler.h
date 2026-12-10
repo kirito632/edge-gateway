@@ -31,19 +31,29 @@ typedef struct {
 esp_err_t cmd_handler_init(const cmd_handler_ctx_t *ctx);
 
 /**
+ * @brief Start the dedicated Core 0 high-priority downlink command task (cmd_task).
+ */
+esp_err_t cmd_handler_start(void);
+
+/**
  * @brief MQTT downlink callback that enqueues incoming command JSON for Core 0 processing.
  */
 void cmd_handler_on_mqtt_cmd(const char *topic, const char *payload, size_t len);
 
 /**
- * @brief Publish a serialized JSON ACK synchronously with QoS 1 PUBACK verification.
+ * @brief Publish a serialized JSON ACK asynchronously with QoS 1 enqueue.
  */
 void cmd_handler_publish_ack(const char *ack_json);
 
 /**
- * @brief Drain and execute all queued downlink commands, resetting TWDT per command.
+ * @brief Return true once cmd_task has executed at least one loop iteration.
  */
-void cmd_handler_process_pending(void);
+bool cmd_handler_is_alive(void);
+
+/**
+ * @brief Return minimum free stack space (bytes) ever remaining for cmd_task.
+ */
+uint32_t cmd_handler_get_stack_hwm_bytes(void);
 
 #ifdef __cplusplus
 }

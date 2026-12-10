@@ -1,5 +1,6 @@
 #include "telemetry_service.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -13,16 +14,17 @@
 #include "edge_storage.h"
 #include "net_mqtt.h"
 #include "gateway_ui.h"
-#include "cmd_handler.h"
 
 static const char *TAG = "telemetry_svc";
+
+#define HISTORY_QUEUE_DEPTH 64U
 
 typedef edge_telemetry_record_t telemetry_record_t;
 
 static QueueHandle_t              s_live_queue              = NULL;
 static QueueHandle_t              s_history_queue           = NULL;
 static uint32_t                   s_telemetry_seq           = 0;
-static uint32_t                   s_mqtt_pub_cnt            = 0;
+static _Atomic uint32_t           s_mqtt_pub_cnt            = 0;
 static volatile uint32_t          s_cache_drop_cnt          = 0;
 static volatile uint32_t          s_poll_interval_ms        = GW_CFG_POLL_INTERVAL_DEFAULT_MS;
 static volatile bool              s_sensor_task_alive       = false;
@@ -60,7 +62,7 @@ static void push_ui_snapshot(const gateway_telemetry_t *t)
 #if CONFIG_GATEWAY_UI_ENABLE
     gateway_ui_state_t st = {
         .telemetry      = *t,
-        .mqtt_pub_cnt   = s_mqtt_pub_cnt,
+        .mqtt_pub_cnt   = atomic_load_explicit(&s_mqtt_pub_cnt, memory_order_relaxed),
         .cache_pending  = edge_cache_pending_count(),
         .cache_drained  = edge_cache_total_drained(),
         .wifi_connected = net_mqtt_is_wifi_connected(),
@@ -192,7 +194,6 @@ static void mqtt_upload_task(void *arg)
         if (s_self_test_hook) {
             s_self_test_hook();
         }
-        cmd_handler_process_pending();
 
 #if !CONFIG_GATEWAY_UI_ENABLE && (CONFIG_GATEWAY_SIM_OFFLINE_SW_PIN >= 0)
         /* If UI is disabled, still poll the simulated offline switch here */
@@ -225,9 +226,9 @@ static void mqtt_upload_task(void *arg)
                     CONFIG_GATEWAY_MQTT_HISTORY_TOPIC, json_buf,
                     CONFIG_GATEWAY_MQTT_PUBACK_TIMEOUT_MS);
                 if (pub_err == ESP_OK) {
-                    s_mqtt_pub_cnt++;
+                    uint32_t pub_cnt = atomic_fetch_add_explicit(&s_mqtt_pub_cnt, 1U, memory_order_relaxed) + 1U;
                     ESP_LOGI(TAG, "[Core %d] History MQTT PUBACK OK (#%lu): %s",
-                             xPortGetCoreID(), (unsigned long)s_mqtt_pub_cnt, json_buf);
+                             xPortGetCoreID(), (unsigned long)pub_cnt, json_buf);
                 } else {
                     esp_err_t push_err = edge_cache_push_record(&rec);
                     if (push_err == ESP_OK) {
@@ -243,6 +244,9 @@ static void mqtt_upload_task(void *arg)
                                            esp_err_to_name(push_err));
                     }
                 }
+                esp_task_wdt_reset();
+                /* Yield back to outer loop after at most 1 sync publish so ota_self_test & UI never starve */
+                break;
             } else {
                 /* Offline OR backlog pending: append to Flash tail to preserve strict history FIFO */
                 esp_err_t push_err = edge_cache_push_record(&rec);
@@ -314,7 +318,7 @@ static void mqtt_upload_task(void *arg)
                             CONFIG_GATEWAY_MQTT_PUBACK_TIMEOUT_MS);
                         if (pub_err == ESP_OK) {
                             (void)edge_cache_ack_n(batch_cnt);
-                            s_mqtt_pub_cnt += (uint32_t)batch_cnt;
+                            atomic_fetch_add_explicit(&s_mqtt_pub_cnt, (uint32_t)batch_cnt, memory_order_relaxed);
                             drained = (int)batch_cnt;
                         } else {
                             ESP_LOGW(TAG, "[Core %d] Backfill PUBACK failed (%s), keeping %u record(s) in Flash",
@@ -323,7 +327,8 @@ static void mqtt_upload_task(void *arg)
                     }
                 }
             } else {
-                while (edge_cache_has_data() && drained < 5) {
+                /* Legacy v2 compat: drain at most 1 PUBACK per outer loop to avoid starving queue/UI/OTA tick */
+                if (edge_cache_has_data()) {
                     size_t clen = 0;
                     esp_err_t err = edge_cache_peek(cached_buf, sizeof(cached_buf), &clen);
                     if (err == ESP_OK) {
@@ -332,18 +337,14 @@ static void mqtt_upload_task(void *arg)
                             CONFIG_GATEWAY_MQTT_PUBACK_TIMEOUT_MS);
                         if (pub_err == ESP_OK) {
                             edge_cache_ack();
-                            s_mqtt_pub_cnt++;
+                            atomic_fetch_add_explicit(&s_mqtt_pub_cnt, 1U, memory_order_relaxed);
                             drained++;
                         } else {
                             ESP_LOGW(TAG, "[Core %d] Backfill PUBACK failed (%s), keeping record in Flash",
                                      xPortGetCoreID(), esp_err_to_name(pub_err));
-                            break;
                         }
-                    } else if (err == ESP_ERR_NOT_FOUND) {
-                        break;
                     }
                     esp_task_wdt_reset();
-                    vTaskDelay(pdMS_TO_TICKS(10));
                 }
             }
 
@@ -376,7 +377,7 @@ esp_err_t telemetry_service_init(uint32_t initial_poll_interval_ms,
         }
     }
     if (!s_history_queue) {
-        s_history_queue = xQueueCreate(16, sizeof(telemetry_record_t));
+        s_history_queue = xQueueCreate(HISTORY_QUEUE_DEPTH, sizeof(telemetry_record_t));
         if (!s_history_queue) {
             return ESP_ERR_NO_MEM;
         }

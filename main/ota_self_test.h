@@ -16,6 +16,7 @@ typedef struct {
     bool (*is_sensor_alive)(void);
     bool (*is_mqtt_live_alive)(void);
     bool (*is_mqtt_upload_alive)(void);
+    bool (*is_cmd_alive)(void);
     void (*publish_ack)(const char *ack_json);
 } ota_self_test_ctx_t;
 

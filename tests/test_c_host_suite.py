@@ -91,6 +91,7 @@ class TestHostCSuite(unittest.TestCase):
                 f"-I{ROOT / 'components' / 'edge_storage' / 'include'}",
                 f"-I{ROOT / 'components' / 'edge_storage' / 'priv_include'}",
                 f"-I{ROOT / 'components' / 'modbus_rtu' / 'include'}",
+                f"-I{ROOT / 'components' / 'net_mqtt'}",
                 *[str(s) for s in sources],
                 "-lm",
                 "-o",

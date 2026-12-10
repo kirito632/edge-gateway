@@ -66,8 +66,9 @@ void ota_self_test_tick(void)
     bool sensor_alive = s_ctx.is_sensor_alive ? s_ctx.is_sensor_alive() : false;
     bool mqtt_alive   = s_ctx.is_mqtt_upload_alive ? s_ctx.is_mqtt_upload_alive() : false;
     bool live_alive   = s_ctx.is_mqtt_live_alive ? s_ctx.is_mqtt_live_alive() : false;
+    bool cmd_alive    = s_ctx.is_cmd_alive ? s_ctx.is_cmd_alive() : false;
 
-    if (sensor_alive && mqtt_alive && live_alive &&
+    if (sensor_alive && mqtt_alive && live_alive && cmd_alive &&
         net_mqtt_is_wifi_connected() && net_mqtt_is_connected() && net_mqtt_has_broker_ack()) {
         if (edge_ota_confirm_valid() == ESP_OK) {
             edge_storage_set_ota_pending_verify(false);
@@ -79,11 +80,12 @@ void ota_self_test_tick(void)
     int64_t elapsed_us = esp_timer_get_time() - s_ctx.boot_time_us;
     int64_t timeout_us = (int64_t)CONFIG_GATEWAY_OTA_SELF_TEST_TIMEOUT_S * 1000000LL;
     if (elapsed_us >= timeout_us) {
-        ESP_LOGE(TAG, "OTA self-test timed out (%ds): sensor=%d mqtt_task=%d live_task=%d wifi=%d mqtt=%d broker_ack=%d",
+        ESP_LOGE(TAG, "OTA self-test timed out (%ds): sensor=%d mqtt_task=%d live_task=%d cmd_task=%d wifi=%d mqtt=%d broker_ack=%d",
                  CONFIG_GATEWAY_OTA_SELF_TEST_TIMEOUT_S,
                  sensor_alive ? 1 : 0,
                  mqtt_alive ? 1 : 0,
                  live_alive ? 1 : 0,
+                 cmd_alive ? 1 : 0,
                  net_mqtt_is_wifi_connected() ? 1 : 0,
                  net_mqtt_is_connected() ? 1 : 0,
                  net_mqtt_has_broker_ack() ? 1 : 0);

@@ -1,6 +1,8 @@
 #include "esp_idf_shim.h"
 #include "edge_storage.h"
+#include "storage_internal.h"
 #include "modbus_rtu.h"
+#include "net_mqtt_puback_ring.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -538,6 +540,185 @@ static void test_modbus_read_registers_frames(void)
                   ESP_ERR_TIMEOUT, "empty RX timeout");
 }
 
+static void test_dual_flash_mutex_atomics_and_syslog_flush_boundaries(void)
+{
+    shim_reset_all();
+    ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "init dual lock test");
+
+    /* 1. Independent cache & syslog mutex handles */
+    SemaphoreHandle_t cache_mtx  = edge_storage_get_cache_mutex();
+    SemaphoreHandle_t syslog_mtx = edge_storage_get_syslog_mutex();
+    ASSERT_TRUE(cache_mtx != NULL, "cache mutex created");
+    ASSERT_TRUE(syslog_mtx != NULL, "syslog mutex created");
+    ASSERT_TRUE(cache_mtx != syslog_mtx, "cache and syslog mutexes are distinct");
+
+    /* 2. Lock-free atomic stats consistency across v3 push / ack */
+    uint32_t pushed_before  = edge_cache_total_pushed();
+    uint32_t drained_before = edge_cache_total_drained();
+    ASSERT_TRUE(edge_cache_is_v3_active(), "v3 active on clean boot");
+
+    edge_telemetry_record_t rec = {
+        .boot_id = 1U, .seq = 1U, .timestamp_ms = 1234U,
+        .temperature = 25.5f, .humidity = 50.0f, .light_lux = 300.0f,
+        .relay_state = false, .quality_mask = 0x03U,
+    };
+    ASSERT_EQ_ERR(edge_cache_push_record(&rec), ESP_OK, "push v3 #1");
+    rec.seq = 2U;
+    ASSERT_EQ_ERR(edge_cache_push_record(&rec), ESP_OK, "push v3 #2");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 2U, "atomic pending == 2");
+    ASSERT_EQ_U32(edge_cache_total_pushed(), pushed_before + 2U, "atomic total_pushed +2");
+    ASSERT_EQ_ERR(edge_cache_ack_n(1U), ESP_OK, "ack 1");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 1U, "atomic pending == 1");
+    ASSERT_EQ_U32(edge_cache_total_drained(), drained_before + 1U, "atomic total_drained +1");
+
+    /* 3. edge_syslog inflight tracking: enqueue increment, full-queue rollback, flush drain & reboot reset */
+    ASSERT_EQ_U32(edge_syslog_inflight_count(), 0U, "initial inflight == 0");
+    ASSERT_EQ_ERR(edge_syslog_flush(0U), ESP_OK, "flush empty queue succeeds immediately");
+
+    for (uint32_t i = 0; i < 32U; i++) {
+        ASSERT_EQ_ERR(edge_syslog_writef(GW_LOG_INFO, "inf-%lu", (unsigned long)i), ESP_OK, "enqueue 32");
+    }
+    ASSERT_EQ_U32(edge_syslog_inflight_count(), 32U, "inflight == 32 when queue full");
+    ASSERT_EQ_U32(edge_syslog_drop_count(), 0U, "zero drops before overflow");
+
+    /* Overflow attempts must roll back inflight count accurately */
+    for (uint32_t i = 0; i < 4U; i++) {
+        ASSERT_EQ_ERR(edge_syslog_write(GW_LOG_WARN, "drop-me"), ESP_ERR_NO_MEM, "overflow returns NO_MEM");
+    }
+    ASSERT_EQ_U32(edge_syslog_inflight_count(), 32U, "inflight rolled back on queue-full");
+    ASSERT_EQ_U32(edge_syslog_drop_count(), 4U, "atomic drop count == 4");
+
+    /* Flush drains all 32 entries and zeroes inflight */
+    ASSERT_EQ_ERR(edge_syslog_flush(1000U), ESP_OK, "flush 32 queued entries");
+    ASSERT_EQ_U32(edge_syslog_inflight_count(), 0U, "inflight == 0 after flush");
+    ASSERT_EQ_U32(edge_syslog_count(), 32U, "atomic syslog valid count == 32");
+
+    /* Unflushed queued items across simulated reboot must reset inflight & drop_cnt cleanly */
+    ASSERT_EQ_ERR(edge_syslog_write(GW_LOG_INFO, "unflushed-1"), ESP_OK, "enqueue unflushed 1");
+    ASSERT_EQ_ERR(edge_syslog_write(GW_LOG_INFO, "unflushed-2"), ESP_OK, "enqueue unflushed 2");
+    ASSERT_EQ_U32(edge_syslog_inflight_count(), 2U, "inflight == 2 before reboot");
+    ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "re-init clears stale queue & inflight");
+    ASSERT_EQ_U32(edge_syslog_inflight_count(), 0U, "inflight reset to 0 on prepare_queue");
+    ASSERT_EQ_U32(edge_syslog_drop_count(), 0U, "drop_cnt reset to 0 on prepare_queue");
+    ASSERT_EQ_U32(edge_syslog_count(), 32U, "persisted syslog count preserved across reboot");
+}
+
+static void test_net_mqtt_puback_ring_concurrency_and_wrap(void)
+{
+    net_mqtt_puback_ring_t ring;
+    net_mqtt_puback_ring_reset(&ring);
+
+    /* Invalid msg_id <= 0 must be ignored */
+    net_mqtt_puback_ring_record(&ring, 0);
+    net_mqtt_puback_ring_record(&ring, -5);
+    ASSERT_TRUE(!net_mqtt_puback_ring_consume(&ring, 0), "consume(0) returns false");
+    ASSERT_TRUE(!net_mqtt_puback_ring_consume(&ring, -5), "consume(-5) returns false");
+
+    /* Interleaved async cmd_ack PUBACKs + sync history PUBACK + late old PUBACK */
+    net_mqtt_puback_ring_record(&ring, 101);
+    net_mqtt_puback_ring_record(&ring, 200); /* target sync history msg_id */
+    net_mqtt_puback_ring_record(&ring, 102);
+    net_mqtt_puback_ring_record(&ring, 50);  /* late PUBACK from timed-out publish */
+    net_mqtt_puback_ring_record(&ring, 103);
+
+    ASSERT_TRUE(net_mqtt_puback_ring_consume(&ring, 200), "target msg_id 200 not overwritten");
+    ASSERT_TRUE(!net_mqtt_puback_ring_consume(&ring, 200), "duplicate consume(200) prevented");
+    ASSERT_TRUE(net_mqtt_puback_ring_consume(&ring, 101), "interleaved 101 still present");
+    ASSERT_TRUE(net_mqtt_puback_ring_consume(&ring, 50), "late 50 still present");
+
+    /* Full ring wrap-around: write 20 IDs (1..20); slots hold 5..20, 1..4 evicted */
+    net_mqtt_puback_ring_reset(&ring);
+    for (int id = 1; id <= (int)(NET_MQTT_PUBACK_RING_SIZE + 4U); id++) {
+        net_mqtt_puback_ring_record(&ring, id);
+    }
+    for (int id = 1; id <= 4; id++) {
+        ASSERT_TRUE(!net_mqtt_puback_ring_consume(&ring, id), "oldest evicted on wrap");
+    }
+    for (int id = 5; id <= (int)(NET_MQTT_PUBACK_RING_SIZE + 4U); id++) {
+        ASSERT_TRUE(net_mqtt_puback_ring_consume(&ring, id), "newest 16 retained after wrap");
+        ASSERT_TRUE(!net_mqtt_puback_ring_consume(&ring, id), "each wrapped id consumed once");
+    }
+
+    /* Reset clears all entries */
+    net_mqtt_puback_ring_record(&ring, 777);
+    net_mqtt_puback_ring_reset(&ring);
+    ASSERT_TRUE(!net_mqtt_puback_ring_consume(&ring, 777), "reset clears previous entries");
+}
+
+static void test_modbus_offline_backoff_and_recovery(void)
+{
+    shim_reset_all();
+    ASSERT_EQ_ERR(modbus_rtu_init(1, 17, 18, 9600), ESP_OK, "modbus_rtu_init for backoff");
+    shim_uart_reset();
+    ASSERT_EQ_U32(shim_uart_tx_count(), 0U, "initial uart tx count == 0");
+
+    gateway_telemetry_t tel;
+    memset(&tel, 0, sizeof(tel));
+
+    /* 1. Five consecutive timeouts reach offline threshold (err_cnt == 5) for both slaves */
+    shim_uart_set_rx(NULL, 0);
+    int64_t t_before = esp_timer_get_time();
+    for (int i = 0; i < 5; i++) {
+        modbus_poll_all(&tel);
+    }
+    ASSERT_EQ_U32(shim_uart_tx_count(), 10U, "5 cycles * 2 slaves == 10 TX");
+    ASSERT_EQ_U32((uint32_t)((esp_timer_get_time() - t_before) / 1000LL), 500U,
+                  "5 cycles * 2 slaves * 50ms == 500ms");
+    ASSERT_EQ_U32(tel.quality_mask, 0x00U, "both slaves offline after 5 failures");
+
+    /* 2. Next 2 cycles must skip UART TX and skip 50ms inter-frame vTaskDelay */
+    t_before = esp_timer_get_time();
+    modbus_poll_all(&tel);
+    modbus_poll_all(&tel);
+    ASSERT_EQ_U32(shim_uart_tx_count(), 10U, "backoff skips UART TX for 2 cycles");
+    ASSERT_EQ_U32((uint32_t)((esp_timer_get_time() - t_before) / 1000LL), 0U,
+                  "backoff skips trailing 50ms vTaskDelay");
+
+    /* 3. Cycle 8 probes both slaves again; still failing -> exponential backoff increases to 4 */
+    t_before = esp_timer_get_time();
+    modbus_poll_all(&tel);
+    ASSERT_EQ_U32(shim_uart_tx_count(), 12U, "due probe sends 1 TX per slave");
+    ASSERT_EQ_U32((uint32_t)((esp_timer_get_time() - t_before) / 1000LL), 100U,
+                  "probe runs normal 50ms delay per slave");
+
+    t_before = esp_timer_get_time();
+    for (int i = 0; i < 4; i++) {
+        modbus_poll_all(&tel);
+    }
+    ASSERT_EQ_U32(shim_uart_tx_count(), 12U, "exponential backoff skips next 4 cycles");
+    ASSERT_EQ_U32((uint32_t)((esp_timer_get_time() - t_before) / 1000LL), 0U,
+                  "exponential backoff skips 50ms delay for all 4 cycles");
+
+    /* 4. Next due probe: slave 0x01 responds validly while slave 0x02 stays offline */
+    uint8_t valid_rx[9] = {0x01, 0x03, 0x04, 0x00, 0xFA, 0x02, 0x30, 0x00, 0x00};
+    uint16_t crc = modbus_crc16(valid_rx, 7);
+    valid_rx[7] = (uint8_t)(crc & 0xFFU);
+    valid_rx[8] = (uint8_t)((crc >> 8) & 0xFFU);
+    shim_uart_set_rx(valid_rx, sizeof(valid_rx));
+
+    modbus_poll_all(&tel);
+    ASSERT_EQ_U32(shim_uart_tx_count(), 14U, "probe sends to both slaves");
+    ASSERT_EQ_U32(tel.quality_mask, 0x01U, "slave 0x01 recovered online, 0x02 still offline");
+    ASSERT_TRUE(tel.temperature > 24.9f && tel.temperature < 25.1f, "slave 0x01 temp decoded");
+    ASSERT_TRUE(tel.humidity > 55.9f && tel.humidity < 56.1f, "slave 0x01 humi decoded");
+
+    /* 5. Immediately following cycle polls recovered slave 0x01 only (0x02 backed off for 8 cycles) */
+    shim_uart_set_rx(valid_rx, sizeof(valid_rx));
+    t_before = esp_timer_get_time();
+    modbus_poll_all(&tel);
+    ASSERT_EQ_U32(shim_uart_tx_count(), 15U, "only recovered slave 0x01 polled");
+    ASSERT_EQ_U32((uint32_t)((esp_timer_get_time() - t_before) / 1000LL), 50U,
+                  "only 1 * 50ms delay for online slave");
+    ASSERT_EQ_U32(tel.quality_mask, 0x01U, "quality_mask remains 0x01");
+
+    /* 6. Re-initializing modbus_rtu resets online & backoff states cleanly */
+    ASSERT_EQ_ERR(modbus_rtu_init(1, 17, 18, 9600), ESP_OK, "re-init resets backoff");
+    shim_uart_reset();
+    ASSERT_EQ_U32(modbus_get_quality_mask(), 0x00U, "re-init clears quality_mask");
+    modbus_poll_all(&tel);
+    ASSERT_EQ_U32(shim_uart_tx_count(), 2U, "after re-init both slaves polled immediately");
+}
+
 int main(void)
 {
     test_cache_basic_and_nor_bitclear();
@@ -552,11 +733,14 @@ int main(void)
     test_cache_v2_to_v3_upgrade_and_pending_verify_guard();
     test_cache_partial_ack_then_wraparound_power_loss();
     test_modbus_read_registers_frames();
+    test_dual_flash_mutex_atomics_and_syslog_flush_boundaries();
+    test_net_mqtt_puback_ring_concurrency_and_wrap();
+    test_modbus_offline_backoff_and_recovery();
 
     if (s_failures != 0) {
         fprintf(stderr, "Host C suite failed with %d failure(s).\n", s_failures);
         return 1;
     }
-    printf("Host C suite: all 12 test groups PASSED.\n");
+    printf("Host C suite: all 15 test groups PASSED.\n");
     return 0;
 }

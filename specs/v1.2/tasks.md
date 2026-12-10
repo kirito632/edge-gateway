@@ -1,6 +1,6 @@
 # Implementation Plan: esp32-s3-edge-gateway v1.2 (Modular Refactoring & Decoupling)
 
-> **Status**: `Active`
+> **Status**: `Completed (Frozen)`
 > **Design & Architecture Notes**: [design.md](design.md)
 > **Predecessor**: [../v1.1/tasks.md](../v1.1/tasks.md)
 

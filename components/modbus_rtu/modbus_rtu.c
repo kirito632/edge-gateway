@@ -14,7 +14,10 @@
 #define CONFIG_GATEWAY_RS485_DE_PIN (-1)
 #endif
 
-#define MODBUS_BUS_LOCK_TIMEOUT_MS 1000U
+#define MODBUS_BUS_LOCK_TIMEOUT_MS   1000U
+#define MODBUS_OFFLINE_ERR_THRESHOLD 5U
+#define MODBUS_BACKOFF_MIN_CYCLES    2U
+#define MODBUS_BACKOFF_MAX_CYCLES    16U
 
 static const char *TAG = "modbus_rtu";
 static int s_uart_num = UART_NUM_1;
@@ -85,6 +88,15 @@ static modbus_dev_t s_dev_list[] = {
     { .dev_addr = 0x02, .func = 0x03, .reg_start = 0x0002, .reg_num = 2 }, /* Light Lux */
 };
 
+#define MODBUS_DEV_COUNT (sizeof(s_dev_list) / sizeof(s_dev_list[0]))
+
+typedef struct {
+    uint8_t skip_remaining; /* Remaining poll cycles to skip before next probe */
+    uint8_t backoff_cycles; /* Current exponential backoff interval in cycles */
+} modbus_backoff_state_t;
+
+static modbus_backoff_state_t s_dev_backoff[MODBUS_DEV_COUNT];
+
 uint16_t modbus_crc16(const uint8_t *data, size_t len)
 {
     uint8_t crc_hi = 0xFF;
@@ -100,6 +112,14 @@ uint16_t modbus_crc16(const uint8_t *data, size_t len)
 esp_err_t modbus_rtu_init(int uart_num, int tx_pin, int rx_pin, int baud_rate)
 {
     s_uart_num = uart_num;
+    for (size_t i = 0; i < MODBUS_DEV_COUNT; i++) {
+        s_dev_list[i].err_cnt = 0;
+        s_dev_list[i].online  = false;
+        s_dev_list[i].val1    = 0.0f;
+        s_dev_list[i].val2    = 0.0f;
+        s_dev_backoff[i].skip_remaining = 0U;
+        s_dev_backoff[i].backoff_cycles = 0U;
+    }
     if (!s_bus_mutex) {
         s_bus_mutex = xSemaphoreCreateMutex();
         if (!s_bus_mutex) {
@@ -342,14 +362,23 @@ void modbus_poll_all(gateway_telemetry_t *out_telemetry)
     }
 #else
     uint16_t regs[8] = {0};
-    size_t dev_cnt = sizeof(s_dev_list) / sizeof(s_dev_list[0]);
+    size_t dev_cnt = MODBUS_DEV_COUNT;
 
     for (size_t i = 0; i < dev_cnt; i++) {
         modbus_dev_t *dev = &s_dev_list[i];
+        modbus_backoff_state_t *bo = &s_dev_backoff[i];
+
+        if (bo->skip_remaining > 0U) {
+            bo->skip_remaining--;
+            continue;
+        }
+
         if (modbus_read_registers(dev->dev_addr, dev->func, dev->reg_start,
                                   dev->reg_num, regs) == ESP_OK) {
             dev->err_cnt = 0;
             dev->online = true;
+            bo->skip_remaining = 0U;
+            bo->backoff_cycles = 0U;
             if (dev->dev_addr == 0x01) {
                 dev->val1 = regs[0] / 10.0f; /* Temperature */
                 dev->val2 = regs[1] / 10.0f; /* Humidity */
@@ -357,9 +386,20 @@ void modbus_poll_all(gateway_telemetry_t *out_telemetry)
                 dev->val1 = (float)(((uint32_t)regs[0] << 16) | regs[1]); /* Lux */
             }
         } else {
-            dev->err_cnt++;
-            if (dev->err_cnt >= 5) {
+            if (dev->err_cnt < UINT16_MAX) {
+                dev->err_cnt++;
+            }
+            if (dev->err_cnt >= MODBUS_OFFLINE_ERR_THRESHOLD) {
                 dev->online = false;
+                if (bo->backoff_cycles == 0U) {
+                    bo->backoff_cycles = MODBUS_BACKOFF_MIN_CYCLES;
+                } else if (bo->backoff_cycles < MODBUS_BACKOFF_MAX_CYCLES) {
+                    uint8_t next = (uint8_t)(bo->backoff_cycles * 2U);
+                    bo->backoff_cycles = (next > MODBUS_BACKOFF_MAX_CYCLES)
+                                             ? MODBUS_BACKOFF_MAX_CYCLES
+                                             : next;
+                }
+                bo->skip_remaining = bo->backoff_cycles;
             }
         }
         vTaskDelay(pdMS_TO_TICKS(50));

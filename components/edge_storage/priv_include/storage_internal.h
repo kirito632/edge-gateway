@@ -59,8 +59,10 @@ _Static_assert(sizeof(cache_entry_t) == CACHE_ENTRY_SIZE, "cache_entry_t size mi
 _Static_assert(sizeof(cache_entry_v3_t) == CACHE_V3_ENTRY_SIZE, "cache_entry_v3_t size mismatch");
 _Static_assert(sizeof(syslog_entry_t) == SYSLOG_ENTRY_SIZE, "syslog_entry_t size mismatch");
 
-/* Shared core handles owned by edge_storage.c */
-SemaphoreHandle_t edge_storage_get_flash_mutex(void);
+/* Shared core handles owned by edge_storage.c.
+ * Lock rule: s_cache_mutex and s_syslog_mutex are strictly independent and must NEVER be nested. */
+SemaphoreHandle_t edge_storage_get_cache_mutex(void);
+SemaphoreHandle_t edge_storage_get_syslog_mutex(void);
 const esp_partition_t *edge_storage_get_log_part(void);
 
 /* Internal lifecycle hooks for edge_config.c */
@@ -70,6 +72,7 @@ esp_err_t edge_config_init_lock(void);
 esp_err_t edge_syslog_prepare_queue(void);
 esp_err_t edge_syslog_start(void);
 void edge_syslog_get_init_stats(uint32_t *out_write_off, uint32_t *out_valid_cnt);
+uint32_t edge_syslog_inflight_count(void);
 
 /* Stateless codec & validation helpers in edge_cache_v3_codec.c */
 bool edge_storage_slot_is_all_ff(const uint8_t *buf, size_t len);

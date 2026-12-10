@@ -45,28 +45,49 @@ void ui_get_state_snapshot(gateway_ui_state_t *out)
 
 int ui_get_sleep_remain_sec(void)
 {
+#if CONFIG_GATEWAY_SCREEN_SLEEP_SEC <= 0
+    return -1;
+#else
     int64_t elapsed_sec = (esp_timer_get_time() - s_last_activity_us) / 1000000LL;
     int remain = CONFIG_GATEWAY_SCREEN_SLEEP_SEC - (int)elapsed_sec;
     return (remain > 0) ? remain : 0;
+#endif
 }
 
-static void refresh_active_screen_locked(void)
+static void refresh_active_screen(uint32_t lock_timeout_ms)
 {
     if (s_active_page == UI_PAGE_MAIN) {
-        ui_screen_main_refresh_locked();
+        if (lvgl_port_lock(lock_timeout_ms)) {
+            ui_screen_main_refresh_locked();
+            lvgl_port_unlock();
+        }
     } else {
-        ui_screen_syslog_refresh_locked(&s_syslog_offset);
+        /* Read Flash syslog snapshot outside lvgl_port_lock to prevent LVGL <-> Flash lock nesting */
+        ui_syslog_snapshot_t snap;
+        ui_screen_syslog_fetch_snapshot(&s_syslog_offset, &snap);
+        if (lvgl_port_lock(lock_timeout_ms)) {
+            ui_screen_syslog_render_locked(&snap);
+            lvgl_port_unlock();
+        }
     }
 }
 
-static void load_and_refresh_active_screen_locked(void)
+static void load_and_refresh_active_screen(uint32_t lock_timeout_ms)
 {
     if (s_active_page == UI_PAGE_MAIN) {
-        lv_screen_load(s_scr_main);
-        ui_screen_main_refresh_locked();
+        if (lvgl_port_lock(lock_timeout_ms)) {
+            lv_screen_load(s_scr_main);
+            ui_screen_main_refresh_locked();
+            lvgl_port_unlock();
+        }
     } else {
-        lv_screen_load(s_scr_syslog);
-        ui_screen_syslog_refresh_locked(&s_syslog_offset);
+        ui_syslog_snapshot_t snap;
+        ui_screen_syslog_fetch_snapshot(&s_syslog_offset, &snap);
+        if (lvgl_port_lock(lock_timeout_ms)) {
+            lv_screen_load(s_scr_syslog);
+            ui_screen_syslog_render_locked(&snap);
+            lvgl_port_unlock();
+        }
     }
 }
 
@@ -101,15 +122,19 @@ static void wake_screen(void)
     (void)ui_bsp_panel_disp_on_off(true);
     ui_bsp_set_backlight(true);
 
-    if (lvgl_port_lock(200)) {
-        load_and_refresh_active_screen_locked();
-        lvgl_port_unlock();
-    }
+    load_and_refresh_active_screen(200);
 }
 
 void gateway_ui_wake(void)
 {
     wake_screen();
+}
+
+void ui_post_btn_event(uint32_t btn_bit)
+{
+    if (s_ui_ctrl_task) {
+        (void)xTaskNotify(s_ui_ctrl_task, btn_bit, eSetBits);
+    }
 }
 
 void gateway_ui_set_toggle_sim_offline_cb(gateway_ui_toggle_sim_offline_cb_t cb)
@@ -153,6 +178,11 @@ static void ui_ctrl_task(void *arg)
         (void)xTaskNotifyWait(0, 0xFFFFFFFFU, &notify_bits, pdMS_TO_TICKS(100));
         int64_t now_us = esp_timer_get_time();
 
+        /* 0. Touch wake / activity heartbeat */
+        if (notify_bits & BTN_BIT_TOUCH_WAKE) {
+            wake_screen();
+        }
+
         /* 1. Pushbutton: NET OFF/ON (toggle simulated offline/online) */
 #if CONFIG_GATEWAY_SIM_OFFLINE_SW_PIN >= 0
         if ((notify_bits & BTN_BIT_NET) && ui_bsp_debounce_accept(now_us, &last_net_us)) {
@@ -173,10 +203,7 @@ static void ui_ctrl_task(void *arg)
                     xSemaphoreGive(s_state_mutex);
                 }
             }
-            if (lvgl_port_lock(200)) {
-                refresh_active_screen_locked();
-                lvgl_port_unlock();
-            }
+            refresh_active_screen(200);
         }
 #endif
 
@@ -191,10 +218,7 @@ static void ui_ctrl_task(void *arg)
                 if (s_active_page == UI_PAGE_SYSLOG) {
                     s_syslog_offset = 0; /* Jump to newest entries */
                 }
-                if (lvgl_port_lock(200)) {
-                    load_and_refresh_active_screen_locked();
-                    lvgl_port_unlock();
-                }
+                load_and_refresh_active_screen(200);
                 ESP_LOGI(TAG, "Switched UI page -> %s",
                          (s_active_page == UI_PAGE_MAIN) ? "MAIN" : "SYSLOG");
             }
@@ -214,10 +238,7 @@ static void ui_ctrl_task(void *arg)
                     } else {
                         s_syslog_offset = 0;
                     }
-                    if (lvgl_port_lock(200)) {
-                        ui_screen_syslog_refresh_locked(&s_syslog_offset);
-                        lvgl_port_unlock();
-                    }
+                    refresh_active_screen(200);
                 }
             }
         }
@@ -239,17 +260,15 @@ static void ui_ctrl_task(void *arg)
                             s_syslog_offset = max_off;
                         }
                     }
-                    if (lvgl_port_lock(200)) {
-                        ui_screen_syslog_refresh_locked(&s_syslog_offset);
-                        lvgl_port_unlock();
-                    }
+                    refresh_active_screen(200);
                 }
             }
         }
 #endif
 
-        /* 5. Check Idle Screen Sleep Timeout */
+        /* 5. Check Idle Screen Sleep Timeout (0 = never sleep) */
         if (!s_screen_sleeping &&
+            (CONFIG_GATEWAY_SCREEN_SLEEP_SEC > 0) &&
             (now_us - s_last_activity_us) >= ((int64_t)CONFIG_GATEWAY_SCREEN_SLEEP_SEC * 1000000LL)) {
             enter_screen_sleep();
         }
@@ -257,10 +276,7 @@ static void ui_ctrl_task(void *arg)
         /* 6. Periodic Dirty-Checked UI Data Refresh (every 500ms while awake) */
         if (!s_screen_sleeping && (now_us - last_refresh_us) >= 500000LL) {
             last_refresh_us = now_us;
-            if (lvgl_port_lock(100)) {
-                refresh_active_screen_locked();
-                lvgl_port_unlock();
-            }
+            refresh_active_screen(100);
         }
     }
 }
@@ -272,10 +288,13 @@ esp_err_t gateway_ui_init(void)
         return ESP_ERR_NO_MEM;
     }
 
-    esp_err_t err = ui_bsp_display_init(NULL);
+    lv_display_t *disp = NULL;
+    esp_err_t err = ui_bsp_display_init(&disp);
     if (err != ESP_OK) {
         return err;
     }
+
+    (void)ui_touch_xpt2046_init(disp);
 
     /* Build Screens */
     if (lvgl_port_lock(0)) {
