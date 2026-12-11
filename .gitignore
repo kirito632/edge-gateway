@@ -1,6 +1,8 @@
 # ESP-IDF build & generated artifacts
 build/
 build_prod/
+build_ble/
+build_prod_ble/
 managed_components/
 sdkconfig
 sdkconfig.old
@@ -9,8 +11,10 @@ sdkconfig.old
 __pycache__/
 *.py[cod]
 
-# AI workflow task artifacts
+# AI workflow & local tool artifacts
 .ai-tasks/
+.workbuddy/
+output/
 
 # Sensitive files
 .env*

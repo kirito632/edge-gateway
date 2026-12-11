@@ -22,12 +22,15 @@ extern "C" {
 #define LCD_DRAW_BUF_LINES     40
 #define SYSLOG_PAGE_ROWS       6
 #define BTN_DEBOUNCE_US        40000LL
+#define BTN_PAGE_LONG_PRESS_US 3000000LL
 
 #define BTN_BIT_NET            (1U << 0)
 #define BTN_BIT_PAGE           (1U << 1)
 #define BTN_BIT_UP             (1U << 2)
 #define BTN_BIT_DOWN           (1U << 3)
 #define BTN_BIT_TOUCH_WAKE     (1U << 4)
+#define BTN_BIT_PAGE_EDGE      (1U << 5)
+#define BTN_BIT_PASSKEY_UPDATE (1U << 6)
 
 typedef enum {
     UI_PAGE_MAIN = 0,
@@ -54,12 +57,14 @@ esp_err_t ui_bsp_display_init(lv_display_t **out_disp);
 void ui_bsp_set_backlight(bool on);
 esp_err_t ui_bsp_panel_disp_on_off(bool on);
 void ui_bsp_buttons_init(TaskHandle_t notify_task);
+int ui_bsp_read_page_btn_level(void);
 bool ui_bsp_debounce_accept(int64_t now_us, int64_t *last_trigger_us);
 esp_err_t ui_touch_xpt2046_init(lv_display_t *disp);
 
 /* Screen modules (ui_screen_main.c / ui_screen_syslog.c) */
 lv_obj_t *ui_screen_main_build(void);
 void ui_screen_main_refresh_locked(void);
+void ui_screen_main_set_passkey_locked(bool show, uint32_t passkey);
 
 typedef struct {
     uint32_t             total;

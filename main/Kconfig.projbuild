@@ -65,7 +65,7 @@ menu "Edge Gateway Configuration"
 
     config GATEWAY_HISTORY_BATCH_SIZE
         int "History Backfill Max Batch Size (1 = single JSON, >1 = JSON array)"
-        default 1
+        default 8
         range 1 16
         help
             Maximum number of cached v3 records packed into one QoS1 history MQTT
@@ -279,6 +279,71 @@ menu "Edge Gateway Configuration"
             help
                 Maximum allowed skew between gateway clock (SNTP epoch when synced, or
                 monotonic uptime seconds when unsynced) and downlink command ts field.
+
+    endmenu
+
+    menu "BLE Provisioning & GATT Service Configuration"
+
+        config GATEWAY_BLE_ENABLE
+            bool "Enable NimBLE Secure Provisioning & GATT Ops Service"
+            default n
+            depends on GATEWAY_UI_ENABLE
+            help
+                Enable NimBLE LE Secure Connections Only provisioning and GATT telemetry/ops
+                services. Requires GATEWAY_UI_ENABLE for physical maintenance window (PAGE 3s hold)
+                and one-time dynamic LCD Passkey display. Keep disabled for default Wokwi builds.
+
+        config GATEWAY_BLE_DEVICE_NAME
+            string "BLE Advertised Device Name"
+            default "ESP32S3-EdgeGW"
+            depends on GATEWAY_BLE_ENABLE
+            help
+                GAP device name advertised during active REMOTE/PHYSICAL maintenance windows.
+
+        config GATEWAY_BLE_ADV_TIMEOUT_S
+            int "BLE Maintenance Window / Advertising Timeout (seconds)"
+            default 300
+            range 30 1800
+            depends on GATEWAY_BLE_ENABLE
+            help
+                Default duration of REMOTE or PHYSICAL maintenance windows. When expired,
+                advertising and new pairing stop while existing authenticated connections remain.
+
+        config GATEWAY_BLE_NOTIFY_MIN_MS
+            int "BLE Device Status Notify Minimum Interval (ms)"
+            default 1000
+            range 100 10000
+            depends on GATEWAY_BLE_ENABLE
+            help
+                Minimum interval for periodic coalesced Device Status notifications.
+                Critical state-change events bypass this rate limit.
+
+        config GATEWAY_BLE_MIN_INTERNAL_BLOCK_KB
+            int "BLE Startup Minimum Internal Contiguous Heap Block (KB)"
+            default 32
+            range 8 128
+            depends on GATEWAY_BLE_ENABLE
+            help
+                Startup internal SRAM largest-free-block threshold required before initializing
+                NimBLE. If below this threshold, BLE init is skipped gracefully without aborting.
+
+        config GATEWAY_PROV_TRIAL_TIMEOUT_S
+            int "Provisioning Trial Connect Timeout (seconds)"
+            default 25
+            range 10 120
+            depends on GATEWAY_BLE_ENABLE
+            help
+                Maximum time to wait for GOT_IP && MQTT_CONNECTED && SUBACK during trial connect
+                before rolling back to the previous network snapshot.
+
+        config GATEWAY_PROV_RECOVER_TIMEOUT_S
+            int "Provisioning Rollback Recovery Timeout (seconds)"
+            default 20
+            range 5 120
+            depends on GATEWAY_BLE_ENABLE
+            help
+                Maximum time to wait for the previous network snapshot to reconnect during
+                ROLLBACK -> RECOVERING before reporting recovered=false and returning to IDLE.
 
     endmenu
 

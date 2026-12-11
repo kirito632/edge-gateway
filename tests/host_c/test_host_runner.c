@@ -3,6 +3,8 @@
 #include "storage_internal.h"
 #include "modbus_rtu.h"
 #include "net_mqtt_puback_ring.h"
+#include "ble_prov_core.h"
+#include "prov_txn.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -719,6 +721,390 @@ static void test_modbus_offline_backoff_and_recovery(void)
     ASSERT_EQ_U32(shim_uart_tx_count(), 2U, "after re-init both slaves polled immediately");
 }
 
+static void test_net_config_atomic_blob_and_isolation(void)
+{
+    shim_reset_all();
+    ASSERT_EQ_ERR(edge_storage_init(), ESP_OK, "init for gw_net tests");
+
+    /* 1. Initial load without gw_net returns ESP_ERR_NOT_FOUND with zeroed struct */
+    gateway_net_config_t loaded;
+    memset(&loaded, 0xAA, sizeof(loaded));
+    ASSERT_EQ_ERR(edge_net_config_load(&loaded), ESP_ERR_NOT_FOUND, "missing gw_net returns NOT_FOUND");
+    ASSERT_EQ_U32(loaded.magic, 0U, "missing gw_net zeroes out_cfg");
+    ASSERT_EQ_U32(loaded.has_wifi, 0U, "missing gw_net has_wifi == 0");
+
+    /* 2. Save valid gw_net blob and verify roundtrip + wear protection */
+    uint32_t commits_before = shim_nvs_commit_count();
+    gateway_net_config_t cfg;
+    memset(&cfg, 0xCC, sizeof(cfg)); /* dirty padding/trailing bytes must be normalized to 0 */
+    cfg.has_wifi = 1U;
+    cfg.has_mqtt = 1U;
+    strcpy(cfg.wifi_ssid, "Factory-AP-5G");
+    strcpy(cfg.wifi_pass, "S3cretP@ssw0rd!");
+    strcpy(cfg.mqtt.uri, "mqtts://broker.example.com:8883");
+    strcpy(cfg.mqtt.client_id, "gw-node-01");
+
+    ASSERT_EQ_ERR(edge_net_config_save(&cfg), ESP_OK, "save gw_net blob");
+    ASSERT_EQ_U32(shim_nvs_commit_count(), commits_before + 1U, "gw_net save committed once");
+
+    /* Identical logical config with different dirty padding must skip commit */
+    memset(&cfg, 0x55, sizeof(cfg));
+    cfg.has_wifi = 1U;
+    cfg.has_mqtt = 1U;
+    strcpy(cfg.wifi_ssid, "Factory-AP-5G");
+    strcpy(cfg.wifi_pass, "S3cretP@ssw0rd!");
+    strcpy(cfg.mqtt.uri, "mqtts://broker.example.com:8883");
+    strcpy(cfg.mqtt.client_id, "gw-node-01");
+    ASSERT_EQ_ERR(edge_net_config_save(&cfg), ESP_OK, "save identical gw_net");
+    ASSERT_EQ_U32(shim_nvs_commit_count(), commits_before + 1U, "identical gw_net skips nvs_commit");
+
+    ASSERT_EQ_ERR(edge_net_config_load(&loaded), ESP_OK, "load gw_net blob");
+    ASSERT_EQ_U32(loaded.magic, GW_NET_CFG_MAGIC, "magic matches");
+    ASSERT_EQ_U32(loaded.version, GW_NET_CFG_VERSION, "version matches");
+    ASSERT_EQ_U32(loaded.has_wifi, 1U, "has_wifi == 1");
+    ASSERT_EQ_U32(loaded.has_mqtt, 1U, "has_mqtt == 1");
+    ASSERT_TRUE(strcmp(loaded.wifi_ssid, "Factory-AP-5G") == 0, "ssid roundtrip");
+    ASSERT_TRUE(strcmp(loaded.wifi_pass, "S3cretP@ssw0rd!") == 0, "pass roundtrip");
+    ASSERT_TRUE(strcmp(loaded.mqtt.uri, "mqtts://broker.example.com:8883") == 0, "uri roundtrip");
+    ASSERT_TRUE(strcmp(loaded.mqtt.client_id, "gw-node-01") == 0, "client_id roundtrip");
+
+    /* 3. factory_reset (edge_config_reset) clears gw_cfg but preserves gw_net and boot_id */
+    gateway_config_t app_cfg = { .poll_interval_ms = 5000U, .relay_state = true };
+    ASSERT_EQ_ERR(edge_config_save(&app_cfg), ESP_OK, "save gw_cfg");
+    gateway_config_t defaults = {0};
+    ASSERT_EQ_ERR(edge_config_reset(&defaults), ESP_OK, "factory_reset gw_cfg");
+    ASSERT_EQ_U32(defaults.poll_interval_ms, GW_CFG_POLL_INTERVAL_DEFAULT_MS, "gw_cfg reset to default");
+    ASSERT_EQ_U32(edge_storage_get_boot_id(), 1U, "boot_id preserved");
+
+    gateway_net_config_t after_factory;
+    ASSERT_EQ_ERR(edge_net_config_load(&after_factory), ESP_OK, "gw_net preserved across factory_reset");
+    ASSERT_TRUE(strcmp(after_factory.wifi_ssid, "Factory-AP-5G") == 0, "gw_net ssid intact");
+
+    /* 4. Corrupted magic, version, CRC32, and size mismatch all fall back cleanly */
+    nvs_handle_t h = 0;
+    ASSERT_EQ_ERR(nvs_open("gw_net", NVS_READWRITE, &h), ESP_OK, "open gw_net for fault injection");
+
+    gateway_net_config_t bad = after_factory;
+    bad.magic ^= 0x1U;
+    ASSERT_EQ_ERR(nvs_set_blob(h, "net_cfg", &bad, sizeof(bad)), ESP_OK, "inject bad magic");
+    ASSERT_EQ_ERR(edge_net_config_load(&loaded), ESP_ERR_NOT_FOUND, "bad magic rejected");
+    ASSERT_EQ_U32(loaded.magic, 0U, "bad magic zeroes out_cfg");
+
+    bad = after_factory;
+    bad.version = 2U;
+    ASSERT_EQ_ERR(nvs_set_blob(h, "net_cfg", &bad, sizeof(bad)), ESP_OK, "inject bad version");
+    ASSERT_EQ_ERR(edge_net_config_load(&loaded), ESP_ERR_NOT_FOUND, "bad version rejected");
+
+    bad = after_factory;
+    bad.crc32 ^= 0x80000000U;
+    ASSERT_EQ_ERR(nvs_set_blob(h, "net_cfg", &bad, sizeof(bad)), ESP_OK, "inject bad crc32");
+    ASSERT_EQ_ERR(edge_net_config_load(&loaded), ESP_ERR_NOT_FOUND, "bad crc32 rejected");
+
+    uint8_t short_blob[16] = {0};
+    ASSERT_EQ_ERR(nvs_set_blob(h, "net_cfg", short_blob, sizeof(short_blob)), ESP_OK, "inject short blob");
+    ASSERT_EQ_ERR(edge_net_config_load(&loaded), ESP_ERR_NOT_FOUND, "short blob rejected");
+    nvs_close(h);
+
+    /* 5. Restore valid gw_net + gw_cfg, then edge_net_config_reset clears only gw_net */
+    ASSERT_EQ_ERR(edge_net_config_save(&cfg), ESP_OK, "restore gw_net");
+    ASSERT_EQ_ERR(edge_config_save(&app_cfg), ESP_OK, "restore gw_cfg");
+
+    uint32_t commits_pre_reset = shim_nvs_commit_count();
+    ASSERT_EQ_ERR(edge_net_config_reset(), ESP_OK, "reset gw_net");
+    ASSERT_EQ_U32(shim_nvs_commit_count(), commits_pre_reset + 1U, "reset gw_net committed");
+    ASSERT_EQ_ERR(edge_net_config_load(&loaded), ESP_ERR_NOT_FOUND, "gw_net empty after reset");
+
+    /* Idempotent second reset skips commit */
+    ASSERT_EQ_ERR(edge_net_config_reset(), ESP_OK, "second reset gw_net is idempotent");
+    ASSERT_EQ_U32(shim_nvs_commit_count(), commits_pre_reset + 1U, "idempotent reset skips commit");
+
+    gateway_config_t app_cfg_after = {0};
+    ASSERT_EQ_ERR(edge_config_load(&app_cfg_after), ESP_OK, "gw_cfg intact after net reset");
+    ASSERT_EQ_U32(app_cfg_after.poll_interval_ms, 5000U, "gw_cfg poll_ms preserved");
+    ASSERT_TRUE(app_cfg_after.relay_state, "gw_cfg relay preserved");
+}
+
+static void test_ble_prov_core_json_wpa_uri_mtu_and_sched(void)
+{
+    ble_prov_req_t req;
+
+    /* 1. Valid full JSON with escaped quotes and backslashes */
+    const char *valid_json =
+        "{\"wifi\":{\"ssid\":\"Lab\\\"AP\\\\1\",\"pass\":\"P@ss\\\"w0rd123\"},"
+        "\"mqtt\":{\"uri\":\"mqtts://broker.example.com:8883\",\"client_id\":\"gw-01\"},"
+        "\"force_save\":true}";
+    ASSERT_EQ_U32(ble_prov_parse_json(valid_json, strlen(valid_json), true, &req),
+                  BLE_PROV_PARSE_OK, "valid escaped JSON parses");
+    ASSERT_TRUE(req.has_wifi && req.has_mqtt && req.force_save, "flags parsed");
+    ASSERT_TRUE(strcmp(req.ssid, "Lab\"AP\\1") == 0, "escaped ssid unescaped");
+    ASSERT_TRUE(strcmp(req.pass, "P@ss\"w0rd123") == 0, "escaped pass unescaped");
+    ASSERT_TRUE(strcmp(req.mqtt_uri, "mqtts://broker.example.com:8883") == 0, "uri parsed");
+    ASSERT_TRUE(strcmp(req.mqtt_client_id, "gw-01") == 0, "client_id parsed");
+
+    /* 2. Duplicate keys (top-level & nested), unknown keys, non-bool force_save, trailing garbage */
+    const char *dup_top = "{\"wifi\":{\"ssid\":\"A\"},\"wifi\":{\"ssid\":\"B\"}}";
+    ASSERT_EQ_U32(ble_prov_parse_json(dup_top, strlen(dup_top), false, &req),
+                  BLE_PROV_PARSE_INVALID_FIELD, "duplicate top key rejected");
+
+    const char *dup_nested = "{\"wifi\":{\"ssid\":\"A\",\"ssid\":\"B\"}}";
+    ASSERT_EQ_U32(ble_prov_parse_json(dup_nested, strlen(dup_nested), false, &req),
+                  BLE_PROV_PARSE_INVALID_FIELD, "duplicate nested key rejected");
+
+    const char *unknown_key = "{\"wifi\":{\"ssid\":\"A\"},\"extra\":1}";
+    ASSERT_EQ_U32(ble_prov_parse_json(unknown_key, strlen(unknown_key), false, &req),
+                  BLE_PROV_PARSE_INVALID_FIELD, "unknown key rejected");
+
+    const char *bad_force = "{\"wifi\":{\"ssid\":\"A\"},\"force_save\":1}";
+    ASSERT_EQ_U32(ble_prov_parse_json(bad_force, strlen(bad_force), false, &req),
+                  BLE_PROV_PARSE_INVALID_FIELD, "non-bool force_save rejected");
+
+    const char *trailing = "{\"wifi\":{\"ssid\":\"A\"}}garbage";
+    ASSERT_EQ_U32(ble_prov_parse_json(trailing, strlen(trailing), false, &req),
+                  BLE_PROV_PARSE_INVALID_JSON, "trailing garbage rejected");
+
+    const char *empty_obj = "{}";
+    ASSERT_EQ_U32(ble_prov_parse_json(empty_obj, strlen(empty_obj), false, &req),
+                  BLE_PROV_PARSE_INVALID_FIELD, "empty object rejected");
+
+    /* 3. SSID UTF-8 byte length (1..32B) and control char rejection */
+    ASSERT_TRUE(!ble_prov_validate_ssid(""), "empty ssid rejected");
+    ASSERT_TRUE(ble_prov_validate_ssid("12345678901234567890123456789012"), "32B ssid valid");
+    ASSERT_TRUE(!ble_prov_validate_ssid("123456789012345678901234567890123"), "33B ssid rejected");
+    /* 10 Chinese chars = 30 UTF-8 bytes (valid); 11 Chinese chars = 33 UTF-8 bytes (rejected) */
+    const char utf8_30[31] =
+        "\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD"
+        "\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD";
+    const char utf8_33[34] =
+        "\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD"
+        "\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD\xE4\xB8\xAD";
+    ASSERT_TRUE(ble_prov_validate_ssid(utf8_30), "30B UTF-8 ssid valid");
+    ASSERT_TRUE(!ble_prov_validate_ssid(utf8_33), "33B UTF-8 ssid rejected");
+    ASSERT_TRUE(!ble_prov_validate_ssid("Bad\nSSID"), "control char in ssid rejected");
+
+    /* 4. WPA password rules: empty, 8..63 printable ASCII, or 64 hex */
+    ASSERT_TRUE(ble_prov_validate_password(""), "empty password (open AP) valid");
+    ASSERT_TRUE(!ble_prov_validate_password("1234567"), "7B password rejected");
+    ASSERT_TRUE(ble_prov_validate_password("12345678"), "8B password valid");
+    ASSERT_TRUE(ble_prov_validate_password(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"), "63B password valid");
+    ASSERT_TRUE(ble_prov_validate_password(
+        "0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789ABCDEF"), "64B hex PSK valid");
+    ASSERT_TRUE(!ble_prov_validate_password(
+        "0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789ABCDEG"), "64B non-hex rejected");
+    ASSERT_TRUE(!ble_prov_validate_password("bad\x01pass!"), "non-printable char in password rejected");
+
+    /* 5. MQTT URI validation (schemes, port bounds, TLS-only, malformed) */
+    ASSERT_TRUE(ble_prov_validate_mqtt_uri("mqtt://broker.emqx.io:1883", false), "mqtt valid");
+    ASSERT_TRUE(ble_prov_validate_mqtt_uri("mqtts://broker.emqx.io:8883", true), "mqtts tls_only valid");
+    ASSERT_TRUE(ble_prov_validate_mqtt_uri("wss://broker.emqx.io:8084/mqtt", true), "wss tls_only valid");
+    ASSERT_TRUE(ble_prov_validate_mqtt_uri("mqtt://[::1]:1883", false), "IPv6 literal valid");
+    ASSERT_TRUE(!ble_prov_validate_mqtt_uri("mqtt://broker.emqx.io:1883", true), "mqtt rejected under tls_only");
+    ASSERT_TRUE(!ble_prov_validate_mqtt_uri("http://broker.emqx.io:1883", false), "http scheme rejected");
+    ASSERT_TRUE(!ble_prov_validate_mqtt_uri("mqtt://:1883", false), "empty host rejected");
+    ASSERT_TRUE(!ble_prov_validate_mqtt_uri("mqtt://broker.emqx.io:0", false), "port 0 rejected");
+    ASSERT_TRUE(!ble_prov_validate_mqtt_uri("mqtt://broker.emqx.io:65536", false), "port 65536 rejected");
+    ASSERT_TRUE(!ble_prov_validate_mqtt_uri("mqtt://user:pass@broker.emqx.io", false), "userinfo rejected");
+    ASSERT_TRUE(!ble_prov_validate_mqtt_uri("mqtt://broker emqx.io", false), "whitespace rejected");
+
+    /* 6. MTU payload selection & low-MTU (23B) anti-truncation */
+    ble_status_snapshot_t snap = {
+        .wifi_connected = true,
+        .mqtt_connected = true,
+        .relay_state = true,
+        .quality_mask = 3U,
+        .temperature = 25.4f,
+        .humidity = 61.2f,
+        .light_lux = 480U,
+        .cache_pending = 5U,
+        .internal_free_heap = 123456U,
+        .ota_state = "valid",
+    };
+    char out_buf[256];
+    size_t out_len = 0U;
+    bool degraded = false;
+    ASSERT_TRUE(ble_prov_format_status_notify(&snap, 247U, out_buf, sizeof(out_buf), &out_len, &degraded),
+                "full status fits MTU 247");
+    ASSERT_TRUE(!degraded && out_len <= 240U && out_buf[out_len - 1U] == '}', "full JSON intact");
+
+    ASSERT_TRUE(ble_prov_format_status_notify(&snap, 23U, out_buf, sizeof(out_buf), &out_len, &degraded),
+                "low MTU 23 degrades cleanly");
+    ASSERT_TRUE(degraded && out_len <= 20U && out_buf[0] == '{' && out_buf[out_len - 1U] == '}',
+                "low MTU produces valid <=20B JSON without truncation");
+    ASSERT_TRUE(!ble_prov_format_status_notify(&snap, 10U, out_buf, sizeof(out_buf), &out_len, &degraded),
+                "impossibly small MTU fails instead of truncating");
+
+    /* 7. Notify coalescing, rate-limiting & critical priority bypass */
+    ble_notify_sched_t sched;
+    ble_notify_sched_init(&sched, 1000U);
+    ASSERT_TRUE(ble_notify_sched_push_periodic(&sched, "P1", 2U), "push P1");
+    ASSERT_TRUE(ble_notify_sched_push_periodic(&sched, "P2", 2U), "push P2 overwrites P1");
+    ASSERT_EQ_U32(sched.periodic_coalesced, 1U, "P1 coalesced");
+
+    char pop_buf[32];
+    size_t pop_len = 0U;
+    bool is_crit = false;
+    ASSERT_TRUE(ble_notify_sched_pop(&sched, 100U, pop_buf, sizeof(pop_buf), &pop_len, &is_crit), "pop P2");
+    ASSERT_TRUE(!is_crit && pop_len == 2U && memcmp(pop_buf, "P2", 2U) == 0, "latest P2 popped");
+
+    /* Rate-limited periodic at t=500ms must wait, but critical event bypasses rate-limit */
+    ASSERT_TRUE(ble_notify_sched_push_periodic(&sched, "P3", 2U), "push P3");
+    ASSERT_TRUE(!ble_notify_sched_pop(&sched, 500U, pop_buf, sizeof(pop_buf), &pop_len, &is_crit),
+                "P3 rate-limited before min_interval_ms");
+    ASSERT_TRUE(ble_notify_sched_push_critical(&sched, "C1", 2U), "push C1");
+    ASSERT_TRUE(ble_notify_sched_pop(&sched, 500U, pop_buf, sizeof(pop_buf), &pop_len, &is_crit),
+                "C1 bypasses rate-limit");
+    ASSERT_TRUE(is_crit && memcmp(pop_buf, "C1", 2U) == 0, "C1 popped as critical");
+
+    /* Periodic becomes due at t=1100ms */
+    ASSERT_TRUE(ble_notify_sched_pop(&sched, 1100U, pop_buf, sizeof(pop_buf), &pop_len, &is_crit),
+                "P3 due at t=1100ms");
+    ASSERT_TRUE(!is_crit && memcmp(pop_buf, "P3", 2U) == 0, "P3 popped");
+
+    /* Critical queue overflow preserves queued items and counts drops */
+    for (uint32_t i = 0; i < BLE_NOTIFY_CRIT_QUEUE_CAP; i++) {
+        ASSERT_TRUE(ble_notify_sched_push_critical(&sched, "CR", 2U), "fill crit queue");
+    }
+    ASSERT_TRUE(!ble_notify_sched_push_critical(&sched, "OV", 2U), "overflow crit queue returns false");
+    ASSERT_EQ_U32(sched.critical_dropped, 1U, "critical_dropped incremented");
+}
+
+static void test_prov_txn_state_machine_and_mutex(void)
+{
+    prov_txn_t txn;
+    prov_txn_init(&txn);
+    ASSERT_TRUE(!prov_txn_is_active(&txn), "starts IDLE");
+
+    prov_net_snapshot_t old_snap = {
+        .has_wifi = true,
+        .has_mqtt = true,
+        .ssid = "Old-AP",
+        .pass = "OldPass123",
+        .mqtt_uri = "mqtt://old.broker:1883",
+        .mqtt_client_id = "gw-old",
+    };
+    ble_prov_req_t req = {
+        .has_wifi = true,
+        .has_mqtt = false,
+        .force_save = false,
+        .ssid = "New-AP",
+        .pass = "NewPass123",
+    };
+    prov_precond_t pre = {
+        .window_type = PROV_WINDOW_REMOTE,
+        .ota_pending_verify = true,
+        .ota_in_progress = false,
+        .sim_offline = false,
+    };
+
+    /* 1. Preconditions & window permissions */
+    ASSERT_EQ_U32(prov_txn_begin(&txn, &req, &pre, &old_snap, 1000U),
+                  PROV_ERR_OTA_PENDING_VERIFY, "rejects OTA_PENDING_VERIFY");
+    pre.ota_pending_verify = false;
+    pre.ota_in_progress = true;
+    ASSERT_EQ_U32(prov_txn_begin(&txn, &req, &pre, &old_snap, 1000U),
+                  PROV_ERR_OTA_IN_PROGRESS, "rejects OTA_IN_PROGRESS");
+    pre.ota_in_progress = false;
+    pre.sim_offline = true;
+    ASSERT_EQ_U32(prov_txn_begin(&txn, &req, &pre, &old_snap, 1000U),
+                  PROV_ERR_SIM_OFFLINE, "rejects SIM_OFFLINE");
+    pre.sim_offline = false;
+    pre.window_type = PROV_WINDOW_NONE;
+    ASSERT_EQ_U32(prov_txn_begin(&txn, &req, &pre, &old_snap, 1000U),
+                  PROV_ERR_WINDOW_REQUIRED, "rejects WINDOW_REQUIRED");
+
+    /* Non-physical window rejects force_save */
+    pre.window_type = PROV_WINDOW_REMOTE;
+    req.force_save = true;
+    ASSERT_EQ_U32(prov_txn_begin(&txn, &req, &pre, &old_snap, 1000U),
+                  PROV_ERR_PHYSICAL_WINDOW_REQUIRED, "REMOTE rejects force_save");
+
+    /* Physical window allows force_save -> FORCE_COMMIT -> SAVED_UNVERIFIED */
+    pre.window_type = PROV_WINDOW_PHYSICAL;
+    ASSERT_EQ_U32(prov_txn_begin(&txn, &req, &pre, &old_snap, 1000U),
+                  PROV_ERR_NONE, "PHYSICAL accepts force_save");
+    ASSERT_EQ_U32(txn.state, PROV_STATE_FORCE_COMMIT, "enters FORCE_COMMIT");
+    ASSERT_TRUE(strcmp(txn.target_cfg.mqtt_uri, "mqtt://old.broker:1883") == 0,
+                "partial wifi update preserves old mqtt_uri");
+    ASSERT_EQ_U32(prov_txn_on_commit_result(&txn, true),
+                  PROV_ACTION_FINISH_OPEN_GATE, "force_save commit finishes");
+    ASSERT_EQ_U32(txn.state, PROV_STATE_IDLE, "back to IDLE");
+    ASSERT_EQ_U32(txn.last_result, PROV_RESULT_SAVED_UNVERIFIED, "result SAVED_UNVERIFIED");
+
+    /* 2. Normal trial-connect success + PROV_BUSY re-entry guard + stale tx_id isolation */
+    req.force_save = false;
+    pre.window_type = PROV_WINDOW_REMOTE;
+    ASSERT_EQ_U32(prov_txn_begin(&txn, &req, &pre, &old_snap, 2000U), PROV_ERR_NONE, "begin trial");
+    ASSERT_EQ_U32(txn.state, PROV_STATE_TRIAL_CONNECTING, "in TRIAL_CONNECTING");
+    uint32_t active_tx = txn.tx_id;
+    ASSERT_EQ_U32(prov_txn_begin(&txn, &req, &pre, &old_snap, 2100U),
+                  PROV_ERR_PROV_BUSY, "concurrent submit returns PROV_BUSY");
+    ASSERT_EQ_U32(txn.tx_id, active_tx, "PROV_BUSY does not alter active tx_id");
+
+    prov_link_diag_t stale = {
+        .tx_id = active_tx - 1U,
+        .got_ip = true, .mqtt_connected = true, .suback_received = true,
+    };
+    ASSERT_EQ_U32(prov_txn_on_link_update(&txn, &stale, 2200U, 15000U, 10000U),
+                  PROV_ACTION_NONE, "stale tx_id ignored");
+
+    prov_link_diag_t ok_diag = {
+        .tx_id = active_tx,
+        .wifi_associated = true, .got_ip = true, .mqtt_connected = true, .suback_received = true,
+    };
+    ASSERT_EQ_U32(prov_txn_on_link_update(&txn, &ok_diag, 3000U, 15000U, 10000U),
+                  PROV_ACTION_COMMIT_NVS, "trial verified -> COMMIT");
+    ASSERT_EQ_U32(txn.state, PROV_STATE_COMMIT, "state COMMIT");
+    ASSERT_EQ_U32(prov_txn_on_commit_result(&txn, true),
+                  PROV_ACTION_FINISH_OPEN_GATE, "commit ok -> IDLE");
+    ASSERT_EQ_U32(txn.last_result, PROV_RESULT_APPLIED, "result APPLIED");
+
+    /* 3. Trial failure -> ROLLBACK -> RECOVERING (recovered=true) */
+    ASSERT_EQ_U32(prov_txn_begin(&txn, &req, &pre, &old_snap, 5000U), PROV_ERR_NONE, "begin trial #2");
+    prov_link_diag_t auth_fail = { .tx_id = txn.tx_id, .link_err = PROV_ERR_WIFI_AUTH_FAILED };
+    ASSERT_EQ_U32(prov_txn_on_link_update(&txn, &auth_fail, 6000U, 15000U, 10000U),
+                  PROV_ACTION_START_ROLLBACK, "auth fail -> ROLLBACK");
+    ASSERT_EQ_U32(txn.state, PROV_STATE_ROLLBACK, "state ROLLBACK");
+    uint32_t pre_rec_tx = txn.tx_id;
+    ASSERT_TRUE(prov_txn_start_recovery(&txn, 6100U), "start recovery");
+    ASSERT_TRUE(txn.tx_id == pre_rec_tx + 1U && txn.state == PROV_STATE_RECOVERING, "fresh recovery tx_id");
+
+    prov_link_diag_t rec_ok = {
+        .tx_id = txn.tx_id, .got_ip = true, .mqtt_connected = true, .suback_received = true,
+    };
+    ASSERT_EQ_U32(prov_txn_on_link_update(&txn, &rec_ok, 8000U, 15000U, 10000U),
+                  PROV_ACTION_FINISH_OPEN_GATE, "recovery succeeded");
+    ASSERT_EQ_U32(txn.state, PROV_STATE_IDLE, "back to IDLE after recovery");
+    ASSERT_EQ_U32(txn.last_err, PROV_ERR_WIFI_AUTH_FAILED, "original fail_err preserved");
+    ASSERT_TRUE(txn.last_recovered && txn.has_recovery_outcome, "recovered=true");
+
+    /* 4. NVS_COMMIT_FAILED triggers ROLLBACK -> RECOVERING timeout (recovered=false) */
+    ASSERT_EQ_U32(prov_txn_begin(&txn, &req, &pre, &old_snap, 10000U), PROV_ERR_NONE, "begin trial #3");
+    ok_diag.tx_id = txn.tx_id;
+    ASSERT_EQ_U32(prov_txn_on_link_update(&txn, &ok_diag, 11000U, 15000U, 10000U),
+                  PROV_ACTION_COMMIT_NVS, "verified");
+    ASSERT_EQ_U32(prov_txn_on_commit_result(&txn, false),
+                  PROV_ACTION_START_ROLLBACK, "NVS commit fail -> ROLLBACK");
+    ASSERT_TRUE(prov_txn_start_recovery(&txn, 11100U), "start recovery after NVS fail");
+    prov_link_diag_t rec_pending = { .tx_id = txn.tx_id };
+    ASSERT_EQ_U32(prov_txn_on_link_update(&txn, &rec_pending, 22000U, 15000U, 10000U),
+                  PROV_ACTION_FINISH_OPEN_GATE, "recovery timeout finishes");
+    ASSERT_EQ_U32(txn.last_err, PROV_ERR_NVS_COMMIT_FAILED, "NVS_COMMIT_FAILED recorded");
+    ASSERT_TRUE(!txn.last_recovered && txn.has_recovery_outcome, "recovered=false on timeout");
+
+    /* 5. Prov Status JSON serialization (normal MTU & low MTU 23B anti-truncation) */
+    char st_buf[160];
+    size_t st_len = 0U;
+    bool st_deg = false;
+    ASSERT_TRUE(prov_txn_format_status_json(&txn, 247U, st_buf, sizeof(st_buf), &st_len, &st_deg),
+                "full prov status fits 247");
+    ASSERT_TRUE(!st_deg && strstr(st_buf, "NVS_COMMIT_FAILED") != NULL &&
+                strstr(st_buf, "\"rec\":false") != NULL, "full prov status fields match");
+    ASSERT_TRUE(prov_txn_format_status_json(&txn, 23U, st_buf, sizeof(st_buf), &st_len, &st_deg),
+                "low MTU prov status degrades cleanly");
+    ASSERT_TRUE(st_deg && st_len <= 20U && st_buf[0] == '{' && st_buf[st_len - 1U] == '}',
+                "low MTU prov status is valid <=20B JSON");
+}
+
 int main(void)
 {
     test_cache_basic_and_nor_bitclear();
@@ -736,11 +1122,14 @@ int main(void)
     test_dual_flash_mutex_atomics_and_syslog_flush_boundaries();
     test_net_mqtt_puback_ring_concurrency_and_wrap();
     test_modbus_offline_backoff_and_recovery();
+    test_net_config_atomic_blob_and_isolation();
+    test_ble_prov_core_json_wpa_uri_mtu_and_sched();
+    test_prov_txn_state_machine_and_mutex();
 
     if (s_failures != 0) {
         fprintf(stderr, "Host C suite failed with %d failure(s).\n", s_failures);
         return 1;
     }
-    printf("Host C suite: all 15 test groups PASSED.\n");
+    printf("Host C suite: all 18 test groups PASSED.\n");
     return 0;
 }

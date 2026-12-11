@@ -18,6 +18,30 @@ typedef struct {
     bool     relay_state;
 } gateway_config_t;
 
+#define GW_NET_CFG_MAGIC   0x47574E43U /* "GWNC" */
+#define GW_NET_CFG_VERSION 1U
+
+typedef struct {
+    char uri[128];
+    char client_id[64];
+} gateway_mqtt_cfg_t;
+
+typedef struct {
+    uint32_t           magic;         /* 0x47574E43 "GWNC" */
+    uint16_t           version;       /* current = 1 */
+    uint16_t           reserved;
+    char               wifi_ssid[33]; /* 1..32B + '\0' */
+    char               wifi_pass[65]; /* 0 / 8..63 printable ASCII / 64 hex + '\0' */
+    gateway_mqtt_cfg_t mqtt;
+    uint8_t            has_wifi;
+    uint8_t            has_mqtt;
+    uint8_t            pad[4];        /* explicit padding before crc32 */
+    uint32_t           crc32;         /* covers all bytes before crc32 */
+} gateway_net_config_t;
+
+_Static_assert(offsetof(gateway_net_config_t, crc32) == 304, "net_cfg layout");
+_Static_assert(sizeof(gateway_net_config_t) == 308, "net_cfg size");
+
 typedef enum {
     GW_LOG_INFO = 0,
     GW_LOG_WARN,
@@ -68,9 +92,29 @@ esp_err_t edge_config_load(gateway_config_t *out_cfg);
 esp_err_t edge_config_save(const gateway_config_t *cfg);
 
 /**
- * @brief Erase persisted config in NVS and optionally return factory defaults.
+ * @brief Erase persisted config in NVS ("gw_cfg" only; preserves "gw_net", "gw_sys", "gw_sec")
+ *        and optionally return factory defaults.
  */
 esp_err_t edge_config_reset(gateway_config_t *out_defaults);
+
+/**
+ * @brief Load persisted network config blob from independent NVS namespace "gw_net".
+ *
+ * @return ESP_OK when a valid magic/version/CRC32 blob is loaded;
+ *         ESP_ERR_NOT_FOUND (with out_cfg zeroed) when absent or corrupted.
+ */
+esp_err_t edge_net_config_load(gateway_net_config_t *out_cfg);
+
+/**
+ * @brief Atomically persist network config blob in NVS namespace "gw_net" key "net_cfg".
+ *        Commits only when normalized blob bytes differ from the stored blob.
+ */
+esp_err_t edge_net_config_save(const gateway_net_config_t *cfg);
+
+/**
+ * @brief Erase persisted network config in NVS namespace "gw_net" without affecting "gw_cfg".
+ */
+esp_err_t edge_net_config_reset(void);
 
 /**
  * @brief Push a JSON telemetry payload into the offline Flash ring buffer.

@@ -1,6 +1,6 @@
 # ESP32-S3 Industrial Edge Gateway
 
-基于 **ESP32-S3 + ESP-IDF v5.4 + FreeRTOS + LVGL** 的工业物联网边缘网关，支持 **Wokwi 无硬件全链路仿真** 与真实硬件部署。覆盖双核并发调度、Modbus RTU (RS485) / 模拟采集、NOR Flash 断网环形缓存与异步系统日志、双通道 MQTT（QoS0 实时直发 + QoS1 可靠补传）、HMAC-SHA256 下行指令鉴权、双分区防变砖 OTA 回滚、ILI9341 LVGL 本地人机界面及 Flash Coredump 故障留痕。
+基于 **ESP32-S3 + ESP-IDF v5.4 + FreeRTOS + LVGL** 的工业物联网边缘网关，支持 **Wokwi 无硬件全链路仿真** 与真实硬件部署。覆盖双核并发调度、Modbus RTU (RS485) / 模拟采集、NOR Flash 断网环形缓存与异步系统日志、双通道 MQTT（QoS0 实时直发 + QoS1 可靠补传）、HMAC-SHA256 下行指令鉴权、NimBLE LE SC-Only 安全动态配网与自定义 GATT 运维服务、双分区防变砖 OTA 回滚、ILI9341 LVGL 本地人机界面及 Flash Coredump 故障留痕。
 
 ## 系统架构
 
@@ -68,21 +68,25 @@ esp32-s3-edge-gateway/
 ├── main/
 │   ├── app_main.c              # 系统初始化编排、复位原因与 coredump 分区探测
 │   ├── telemetry_service.c     # sensor_poll / mqtt_live / mqtt_upload 任务与双通道遥测
-│   ├── cmd_handler.c           # 下行 MQTT 指令队列解耦分发与 cmd_ack 应答
-│   ├── cmd_auth.c              # 下行指令 HMAC-SHA256 验签与 16 槽位 nonce 防重放
+│   ├── cmd_handler.c           # MQTT/BLE 双入口认证解耦、命令白名单与回执分发
+│   ├── cmd_auth.c              # MQTT 下行指令 HMAC-SHA256 验签与 16 槽位 nonce 防重放
+│   ├── prov_txn.c              # 纯 C11 两阶段配网事务状态机（宿主机单测覆盖）
+│   ├── prov_worker.c           # Core 0 配网事务编排、上行闸门与物理维护窗口处理
 │   ├── ota_self_test.c         # PENDING_VERIFY 态多维健康自检与超时回滚闭环
-│   └── Kconfig.projbuild       # Wi-Fi / MQTT / Modbus / OTA / UI 全部菜单配置项
+│   └── Kconfig.projbuild       # Wi-Fi / MQTT / BLE / Modbus / OTA / UI 全部菜单配置项
 ├── components/
 │   ├── modbus_rtu/             # RS485 半双工互斥、CRC16、异常帧快返与无硬件模拟采集
-│   ├── edge_storage/           # cache 紧凑环形缓存 v3/v2、异步 syslog v2 与 NVS 配置分层
-│   ├── net_mqtt/               # Wi-Fi STA 重连、SNTP 对时、esp-mqtt (QoS0/QoS1/MQTTS)
+│   ├── edge_storage/           # cache 紧凑环形缓存 v3/v2、异步 syslog v2 与 NVS 分层（gw_cfg/gw_net）
+│   ├── net_mqtt/               # Wi-Fi STA 切换握手/上行闸门、SNTP 对时、esp-mqtt (QoS0/QoS1/MQTTS)
+│   ├── ble_gateway/            # NimBLE LE SC-Only 安全传输、双 GATT 服务与纯 C11 ble_prov_core
 │   ├── edge_ota/               # 双分区异步 HTTP/HTTPS OTA、防降级拦截与回滚控制
-│   └── gateway_ui/             # ILI9341 BSP、LVGL 脏检查按需重绘、4 键中断消抖与息屏
-├── tests/                      # Python + 宿主机 C 单元测试套件（缓存/Modbus/鉴权/分区）
+│   └── gateway_ui/             # ILI9341 BSP、LVGL 脏检查按需重绘、PAGE 长按 3s 与 Passkey 覆盖层
+├── tests/                      # Python + 宿主机 C 单元测试套件（缓存/Modbus/BLE协议/鉴权/分区）
 ├── specs/                      # 里程碑设计文档与任务清单（入口见 specs/README.md）
 ├── docs/                       # 架构深入说明与历史工程变更归档
 ├── partitions.csv              # 自定义 8MB Flash 分区表
-├── sdkconfig.defaults          # Wokwi 开箱即用默认配置
+├── sdkconfig.defaults          # Wokwi 开箱即用默认配置（BLE 默认关闭）
+├── sdkconfig.defaults.ble      # NimBLE LE SC-Only 配网与 Wi-Fi/BLE 共存叠加层
 ├── sdkconfig.defaults.prod     # 生产安全叠加层（MQTTS / HTTPS OTA / 强制验签 / 镜像签名）
 ├── diagram.json                # Wokwi 电路连线与外设仿真拓扑
 └── wokwi.toml                  # Wokwi 固件加载配置
@@ -92,7 +96,7 @@ esp32-s3-edge-gateway/
 
 | 分区名 | 类型 / 子类型 | 起始偏移 | 大小 | 用途 |
 |---|---|---|---|---|
-| `nvs` | `data / nvs` | `0x9000` | `24 KB` | 运行参数 (`gw_cfg`)、重启计数 (`gw_sys`) 与鉴权密钥 (`gw_sec`) |
+| `nvs` | `data / nvs` | `0x9000` | `24 KB` | 业务参数 (`gw_cfg`)、网络凭据原子 Blob (`gw_net`)、重启计数 (`gw_sys`)、密钥 (`gw_sec`) 与 NimBLE 绑定 |
 | `otadata` | `data / ota` | `0xF000` | `8 KB` | Bootloader OTA 启动槽位与 `PENDING_VERIFY` 状态 |
 | `phy_init` | `data / phy` | `0x11000` | `4 KB` | Wi-Fi/RF 校准数据 |
 | `ota_0` | `app / ota_0` | `0x20000` | `2.5 MB` | 应用固件槽位 0 |
@@ -107,7 +111,7 @@ esp32-s3-edge-gateway/
 |---|---|---|---|---|
 | **ILI9341 2.8" SPI** | `CS` / `DC` / `RST` / `MOSI` / `SCK` / `LED` | `10` / `9` / `14` / `11` / `12` / `8` | — | SPI 20MHz，背光独立控制 |
 | **红色按键 `btn_net`** | `NET OFF/ON` | `GPIO 4` | `N` | 切换模拟断网 / 恢复联网 |
-| **蓝色按键 `btn_page`** | `PAGE/WAKE` | `GPIO 5` | `P` | 切换实时主界面 ↔ Syslog 日志页 / 息屏唤醒 |
+| **蓝色按键 `btn_page`** | `PAGE/WAKE` | `GPIO 5` | `P` | 短按松手切换实时主界面 ↔ Syslog / 息屏唤醒；**长按 3s** 拉起 BLE `PHYSICAL` 维护窗口 |
 | **绿色按键 `btn_up`** | `LOG UP` | `GPIO 6` | `U` | 日志页向上滚动 |
 | **黄色按键 `btn_down`** | `LOG DN` | `GPIO 7` | `D` | 日志页向下滚动 |
 
@@ -162,18 +166,25 @@ idf.py build
    idf.py -p COMx flash monitor
    ```
 
-### 4. 生产安全配置构建（可选）
+### 4. BLE 安全配网与生产安全叠加层构建（可选）
 
-生产环境可叠加 `sdkconfig.defaults.prod`，开启 **MQTTS (`8883`)、HTTPS-only OTA、强制 HMAC-SHA256 指令验签与固件镜像签名校验**：
+- **NimBLE 配网与 Wi-Fi/BLE 共存构建**（真机部署，保持 Wokwi 默认配置零回归）：
+  ```powershell
+  $env:SDKCONFIG_DEFAULTS = "sdkconfig.defaults;sdkconfig.defaults.ble"
+  idf.py -B build_ble -D SDKCONFIG=build_ble/sdkconfig build
+  ```
+  - 启用 LE SC-Only（`DISPLAY_ONLY` + `esp_random()` 一次性 6 位 LCD Passkey，无静态 Passkey）、Provisioning + Telemetry/Ops 双自定义 128-bit GATT 服务与两阶段试连回滚；
+  - 首次无持久化 `"gw_net"` 启动或长按 `PAGE` 键 3s 打开 `PHYSICAL` 维护窗口允许新配对与 `force_save`/`net_reset`/`ble_unpair_all`；远程 MQTT `ble_adv` 仅打开 `REMOTE` 窗口（允许已绑定设备重连，拒绝新配对）。
 
-```powershell
-# 生成本地测试用签名密钥（严禁将 *.pem / *.key 提交至 Git）
-espsecure.py generate_signing_key --version 2 ota_signing_key.pem
+- **生产安全叠加层构建**（开启 **MQTTS (`8883`)、HTTPS-only OTA、强制 HMAC-SHA256 指令验签与固件镜像签名校验**，可与 `sdkconfig.defaults.ble` 组合）：
+  ```powershell
+  # 生成本地测试用签名密钥（严禁将 *.pem / *.key 提交至 Git）
+  espsecure.py generate_signing_key --version 2 ota_signing_key.pem
 
-# 使用生产安全叠加层构建至独立目录 build_prod
-$env:SDKCONFIG_DEFAULTS = "sdkconfig.defaults;sdkconfig.defaults.prod"
-idf.py -B build_prod reconfigure build
-```
+  # 生产构建（如需同时启用 BLE，在末尾追加 ;sdkconfig.defaults.ble）
+  $env:SDKCONFIG_DEFAULTS = "sdkconfig.defaults;sdkconfig.defaults.prod"
+  idf.py -B build_prod -D SDKCONFIG=build_prod/sdkconfig build
+  ```
 
 > 生产指令验签所需的 HMAC-SHA256 密钥须在产线预置到 NVS 命名空间 `"gw_sec"` 的 `"cmd_hmac_key"` 键中。
 
@@ -202,13 +213,14 @@ python -m unittest discover -s tests -v
 
 | `cmd` | 示例载荷 | 说明 |
 |---|---|---|
-| `get_status` | `{"req_id":"1","cmd":"get_status"}` | 查询固件版本、分区/OTA 状态、缓存计数、堆内存、复位原因与各任务栈水位 |
+| `get_status` | `{"req_id":"1","cmd":"get_status"}` | 查询固件版本、分区/OTA 状态、缓存计数、总堆与内部 SRAM/DMA/PSRAM 诊断、BLE/配网态、复位原因与各任务栈水位 |
 | `set_interval` | `{"req_id":"2","cmd":"set_interval","value":2000}` | 动态修改采样周期（ms）并持久化至 NVS |
 | `set_relay` | `{"req_id":"3","cmd":"set_relay","state":1}` | 通过 Modbus 写入继电器状态 (`0`/`1`) 并持久化至 NVS |
-| `factory_reset` | `{"req_id":"4","cmd":"factory_reset"}` | 恢复 NVS `"gw_cfg"` 默认参数（保留 `boot_id`） |
-| `ota` | `{"req_id":"5","cmd":"ota","url":"http://.../fw.bin"}` | 触发异步双分区 OTA（默认拦截同版本与降级，可附 `"force":true`） |
+| `factory_reset` | `{"req_id":"4","cmd":"factory_reset"}` | 恢复 NVS `"gw_cfg"` 业务参数默认值（保留 `"gw_net"`、NimBLE 绑定、`boot_id` 与 `"gw_sec"`） |
+| `ble_adv` | `{"req_id":"8","cmd":"ble_adv","enable":true,"timeout_s":300}` | 远程开关 BLE `REMOTE` 维护窗口（BLE 来源仅允许 `enable:false`） |
+| `ota` | `{"req_id":"5","cmd":"ota","url":"http://.../fw.bin"}` | 触发异步双分区 OTA（默认拦截同版本与降级，配网进行中拒绝 `prov_in_progress`） |
 | `rollback` | `{"req_id":"6","cmd":"rollback"}` | 手动回滚至另一有效 OTA 分区并重启 |
-| `reboot` | `{"req_id":"7","cmd":"reboot"}` | 刷盘异步日志后安全软重启 |
+| `reboot` | `{"req_id":"7","cmd":"reboot"}` | 等待回执确认并刷盘异步日志后安全软重启 |
 
 ---
 

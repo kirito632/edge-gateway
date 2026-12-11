@@ -49,10 +49,12 @@ typedef struct {
 
 /* ---- Simulated NVS ---- */
 #define SHIM_NVS_MAX_ENTRIES 32
+#define SHIM_NVS_MAX_BLOB    512
 typedef enum {
     SHIM_NVS_NONE = 0,
     SHIM_NVS_U8,
     SHIM_NVS_U32,
+    SHIM_NVS_BLOB,
 } shim_nvs_type_t;
 
 typedef struct {
@@ -61,6 +63,8 @@ typedef struct {
     char            key[16];
     shim_nvs_type_t type;
     uint32_t        val;
+    uint8_t         blob[SHIM_NVS_MAX_BLOB];
+    size_t          blob_len;
 } shim_nvs_entry_t;
 
 typedef struct {
@@ -97,8 +101,9 @@ const char *esp_err_to_name(esp_err_t code)
     case ESP_ERR_TIMEOUT:          return "ESP_ERR_TIMEOUT";
     case ESP_ERR_INVALID_RESPONSE: return "ESP_ERR_INVALID_RESPONSE";
     case ESP_ERR_INVALID_CRC:      return "ESP_ERR_INVALID_CRC";
-    case ESP_ERR_NVS_NOT_FOUND:    return "ESP_ERR_NVS_NOT_FOUND";
-    default:                       return "ESP_ERR_UNKNOWN";
+    case ESP_ERR_NVS_NOT_FOUND:      return "ESP_ERR_NVS_NOT_FOUND";
+    case ESP_ERR_NVS_INVALID_LENGTH: return "ESP_ERR_NVS_INVALID_LENGTH";
+    default:                         return "ESP_ERR_UNKNOWN";
     }
 }
 
@@ -453,6 +458,47 @@ esp_err_t nvs_set_u8(nvs_handle_t handle, const char *key, uint8_t value)
     }
     e->type = SHIM_NVS_U8;
     e->val  = value;
+    return ESP_OK;
+}
+
+esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *out_value, size_t *length)
+{
+    if (!length) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    shim_nvs_entry_t *e = find_nvs_entry(handle, key, false);
+    if (!e || e->type != SHIM_NVS_BLOB) {
+        return ESP_ERR_NVS_NOT_FOUND;
+    }
+    if (!out_value) {
+        *length = e->blob_len;
+        return ESP_OK;
+    }
+    if (*length < e->blob_len) {
+        *length = e->blob_len;
+        return ESP_ERR_NVS_INVALID_LENGTH;
+    }
+    if (e->blob_len > 0U) {
+        memcpy(out_value, e->blob, e->blob_len);
+    }
+    *length = e->blob_len;
+    return ESP_OK;
+}
+
+esp_err_t nvs_set_blob(nvs_handle_t handle, const char *key, const void *value, size_t length)
+{
+    if (!value || length > SHIM_NVS_MAX_BLOB) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    shim_nvs_entry_t *e = find_nvs_entry(handle, key, true);
+    if (!e) {
+        return ESP_ERR_NO_MEM;
+    }
+    e->type     = SHIM_NVS_BLOB;
+    e->blob_len = length;
+    if (length > 0U) {
+        memcpy(e->blob, value, length);
+    }
     return ESP_OK;
 }
 

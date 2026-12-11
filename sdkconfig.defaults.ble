@@ -1,0 +1,31 @@
+# BLE Provisioning & Wi-Fi/BLE Coexistence Overlay for esp32-s3-edge-gateway
+# Usage (standalone BLE build without overwriting root sdkconfig):
+#   $env:SDKCONFIG_DEFAULTS = "sdkconfig.defaults;sdkconfig.defaults.ble"
+#   idf.py -B build_ble -D SDKCONFIG=build_ble/sdkconfig reconfigure build
+#
+# Combined Production + BLE build:
+#   $env:SDKCONFIG_DEFAULTS = "sdkconfig.defaults;sdkconfig.defaults.prod;sdkconfig.defaults.ble"
+#   idf.py -B build_prod_ble -D SDKCONFIG=build_prod_ble/sdkconfig reconfigure build
+
+# 1. NimBLE Host & Controller pinned to Core 0 (preserves Core 1 real-time sensor & LVGL)
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_PINNED_TO_CORE_0=y
+CONFIG_BT_CTRL_PINNED_TO_CORE_0=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=247
+
+# 2. LE Secure Connections Only & Bond Persistence
+CONFIG_BT_NIMBLE_SECURITY_ENABLE=y
+CONFIG_BT_NIMBLE_SM_LEGACY=n
+CONFIG_BT_NIMBLE_SM_SC=y
+CONFIG_BT_NIMBLE_SM_SC_ONLY=1
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
+CONFIG_BT_NIMBLE_MAX_BONDS=2
+
+# 3. Wi-Fi / BLE Software Coexistence & PSRAM Graceful Degradation
+CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
+CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+
+# 4. Enable Gateway BLE Service
+CONFIG_GATEWAY_BLE_ENABLE=y

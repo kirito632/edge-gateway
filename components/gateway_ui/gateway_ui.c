@@ -13,6 +13,9 @@ static TaskHandle_t                       s_ui_ctrl_task          = NULL;
 static SemaphoreHandle_t                  s_state_mutex           = NULL;
 static gateway_ui_state_t                 s_state                 = {0};
 static gateway_ui_toggle_sim_offline_cb_t s_toggle_sim_offline_cb = NULL;
+static gateway_ui_maint_window_cb_t       s_maint_window_cb       = NULL;
+static bool                               s_passkey_visible       = false;
+static uint32_t                           s_passkey_value         = 0U;
 
 /* UI page & sleep state */
 static ui_page_t s_active_page      = UI_PAGE_MAIN;
@@ -148,6 +151,45 @@ void gateway_ui_set_toggle_sim_offline_cb(gateway_ui_toggle_sim_offline_cb_t cb)
     }
 }
 
+void gateway_ui_set_maint_window_cb(gateway_ui_maint_window_cb_t cb)
+{
+    if (s_state_mutex) {
+        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+        s_maint_window_cb = cb;
+        xSemaphoreGive(s_state_mutex);
+    } else {
+        s_maint_window_cb = cb;
+    }
+}
+
+void gateway_ui_show_passkey(uint32_t passkey)
+{
+    if (s_state_mutex) {
+        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+        s_passkey_visible = true;
+        s_passkey_value   = passkey % 1000000U;
+        xSemaphoreGive(s_state_mutex);
+    } else {
+        s_passkey_visible = true;
+        s_passkey_value   = passkey % 1000000U;
+    }
+    ui_post_btn_event(BTN_BIT_PASSKEY_UPDATE);
+}
+
+void gateway_ui_clear_passkey(void)
+{
+    if (s_state_mutex) {
+        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+        s_passkey_visible = false;
+        s_passkey_value   = 0U;
+        xSemaphoreGive(s_state_mutex);
+    } else {
+        s_passkey_visible = false;
+        s_passkey_value   = 0U;
+    }
+    ui_post_btn_event(BTN_BIT_PASSKEY_UPDATE);
+}
+
 void gateway_ui_update_state(const gateway_ui_state_t *state)
 {
     if (!state || !s_state_mutex) return;
@@ -164,14 +206,36 @@ uint32_t gateway_ui_get_ctrl_stack_hwm_bytes(void)
     return (uint32_t)(uxTaskGetStackHighWaterMark(s_ui_ctrl_task) * sizeof(StackType_t));
 }
 
+static void handle_page_short_press(int64_t now_us)
+{
+    if (s_screen_sleeping) {
+        wake_screen();
+    } else {
+        s_last_activity_us = now_us;
+        s_active_page = (s_active_page == UI_PAGE_MAIN) ? UI_PAGE_SYSLOG : UI_PAGE_MAIN;
+        if (s_active_page == UI_PAGE_SYSLOG) {
+            s_syslog_offset = 0; /* Jump to newest entries */
+        }
+        load_and_refresh_active_screen(200);
+        ESP_LOGI(TAG, "Switched UI page -> %s",
+                 (s_active_page == UI_PAGE_MAIN) ? "MAIN" : "SYSLOG");
+    }
+}
+
 static void ui_ctrl_task(void *arg)
 {
     (void)arg;
-    int64_t last_net_us     = 0;
-    int64_t last_page_us    = 0;
-    int64_t last_up_us      = 0;
-    int64_t last_down_us    = 0;
-    int64_t last_refresh_us = 0;
+    int64_t last_net_us        = 0;
+    int64_t last_page_touch_us = 0;
+    int64_t last_page_edge_us  = 0;
+    int64_t last_up_us         = 0;
+    int64_t last_down_us       = 0;
+    int64_t last_refresh_us    = 0;
+
+    bool    page_pressed        = false;
+    bool    page_long_fired     = false;
+    int64_t page_press_start_us = 0;
+    bool    passkey_active      = false;
 
     while (1) {
         uint32_t notify_bits = 0;
@@ -181,6 +245,26 @@ static void ui_ctrl_task(void *arg)
         /* 0. Touch wake / activity heartbeat */
         if (notify_bits & BTN_BIT_TOUCH_WAKE) {
             wake_screen();
+        }
+
+        /* 0.5. Passkey overlay update from Core 0 (preserves lvgl_port_lock -> s_state_mutex order) */
+        if (notify_bits & BTN_BIT_PASSKEY_UPDATE) {
+            bool pk_show = false;
+            uint32_t pk_val = 0U;
+            if (s_state_mutex) {
+                xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+                pk_show = s_passkey_visible;
+                pk_val  = s_passkey_value;
+                xSemaphoreGive(s_state_mutex);
+            }
+            passkey_active = pk_show;
+            if (pk_show) {
+                wake_screen();
+            }
+            if (lvgl_port_lock(200)) {
+                ui_screen_main_set_passkey_locked(pk_show, pk_val);
+                lvgl_port_unlock();
+            }
         }
 
         /* 1. Pushbutton: NET OFF/ON (toggle simulated offline/online) */
@@ -207,20 +291,48 @@ static void ui_ctrl_task(void *arg)
         }
 #endif
 
-        /* 2. Pushbutton: PAGE / WAKE */
+        /* 2. Touch button: immediate PAGE switch / wake */
+        if ((notify_bits & BTN_BIT_PAGE) && ui_bsp_debounce_accept(now_us, &last_page_touch_us)) {
+            handle_page_short_press(now_us);
+        }
+
+        /* 2.5. Physical PAGE button: release short-press (<3s) vs 3s hold maintenance window */
 #if CONFIG_GATEWAY_BTN_PAGE_PIN >= 0
-        if ((notify_bits & BTN_BIT_PAGE) && ui_bsp_debounce_accept(now_us, &last_page_us)) {
-            if (s_screen_sleeping) {
-                wake_screen();
-            } else {
-                s_last_activity_us = now_us;
-                s_active_page = (s_active_page == UI_PAGE_MAIN) ? UI_PAGE_SYSLOG : UI_PAGE_MAIN;
-                if (s_active_page == UI_PAGE_SYSLOG) {
-                    s_syslog_offset = 0; /* Jump to newest entries */
+        {
+            int page_lvl = ui_bsp_read_page_btn_level();
+            if (page_lvl == 0) {
+                if (!page_pressed) {
+                    if (ui_bsp_debounce_accept(now_us, &last_page_edge_us)) {
+                        page_pressed        = true;
+                        page_long_fired     = false;
+                        page_press_start_us = now_us;
+                    }
+                } else if (!page_long_fired &&
+                           (now_us - page_press_start_us) >= BTN_PAGE_LONG_PRESS_US) {
+                    page_long_fired = true;
+                    wake_screen();
+                    gateway_ui_maint_window_cb_t maint_cb = NULL;
+                    if (s_state_mutex) {
+                        xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+                        maint_cb = s_maint_window_cb;
+                        xSemaphoreGive(s_state_mutex);
+                    } else {
+                        maint_cb = s_maint_window_cb;
+                    }
+                    ESP_LOGI(TAG, "PAGE long press (3s) -> trigger physical maintenance window");
+                    if (maint_cb) {
+                        maint_cb();
+                    }
                 }
-                load_and_refresh_active_screen(200);
-                ESP_LOGI(TAG, "Switched UI page -> %s",
-                         (s_active_page == UI_PAGE_MAIN) ? "MAIN" : "SYSLOG");
+            } else if (page_pressed) {
+                if (ui_bsp_debounce_accept(now_us, &last_page_edge_us)) {
+                    bool was_long = page_long_fired;
+                    page_pressed    = false;
+                    page_long_fired = false;
+                    if (!was_long) {
+                        handle_page_short_press(now_us);
+                    }
+                }
             }
         }
 #endif
@@ -266,8 +378,12 @@ static void ui_ctrl_task(void *arg)
         }
 #endif
 
-        /* 5. Check Idle Screen Sleep Timeout (0 = never sleep) */
+        /* 5. Check Idle Screen Sleep Timeout (0 = never sleep; paused while Passkey shown) */
+        if (passkey_active) {
+            s_last_activity_us = now_us;
+        }
         if (!s_screen_sleeping &&
+            !passkey_active &&
             (CONFIG_GATEWAY_SCREEN_SLEEP_SEC > 0) &&
             (now_us - s_last_activity_us) >= ((int64_t)CONFIG_GATEWAY_SCREEN_SLEEP_SEC * 1000000LL)) {
             enter_screen_sleep();

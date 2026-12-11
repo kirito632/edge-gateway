@@ -1,14 +1,19 @@
 #include "storage_internal.h"
 #include "esp_log.h"
+#include "esp_rom_crc.h"
 #include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include <string.h>
 
 static const char *TAG = "edge_config";
 
 #define NVS_NS_CFG      "gw_cfg"
 #define NVS_KEY_POLL_MS "poll_ms"
 #define NVS_KEY_RELAY   "relay"
+
+#define NVS_NS_NET      "gw_net"
+#define NVS_KEY_NET_CFG "net_cfg"
 
 static SemaphoreHandle_t s_cfg_mutex = NULL;
 
@@ -146,5 +151,195 @@ esp_err_t edge_config_reset(gateway_config_t *out_defaults)
         nvs_close(h);
     }
     xSemaphoreGive(s_cfg_mutex);
+    return err;
+}
+
+static uint32_t net_config_calc_crc(const gateway_net_config_t *cfg)
+{
+    return esp_rom_crc32_le(0, (const uint8_t *)cfg, offsetof(gateway_net_config_t, crc32));
+}
+
+static void copy_cstr_zero_padded(char *dst, size_t dst_size, const char *src)
+{
+    if (!dst || dst_size == 0 || !src) {
+        return;
+    }
+    size_t len = strnlen(src, dst_size - 1U);
+    if (len > 0U) {
+        memcpy(dst, src, len);
+    }
+    dst[len] = '\0';
+}
+
+static bool net_config_is_valid(const gateway_net_config_t *cfg)
+{
+    if (!cfg) {
+        return false;
+    }
+    if (cfg->magic != GW_NET_CFG_MAGIC || cfg->version != GW_NET_CFG_VERSION) {
+        return false;
+    }
+    if (cfg->wifi_ssid[sizeof(cfg->wifi_ssid) - 1U] != '\0' ||
+        cfg->wifi_pass[sizeof(cfg->wifi_pass) - 1U] != '\0' ||
+        cfg->mqtt.uri[sizeof(cfg->mqtt.uri) - 1U] != '\0' ||
+        cfg->mqtt.client_id[sizeof(cfg->mqtt.client_id) - 1U] != '\0') {
+        return false;
+    }
+    return net_config_calc_crc(cfg) == cfg->crc32;
+}
+
+esp_err_t edge_net_config_load(gateway_net_config_t *out_cfg)
+{
+    if (!out_cfg) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memset(out_cfg, 0, sizeof(*out_cfg));
+
+    if (!s_cfg_mutex) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    xSemaphoreTake(s_cfg_mutex, portMAX_DELAY);
+    nvs_handle_t h = 0;
+    esp_err_t err = nvs_open(NVS_NS_NET, NVS_READONLY, &h);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        xSemaphoreGive(s_cfg_mutex);
+        ESP_LOGI(TAG, "NVS gw_net not found, caller will use compile-time defaults");
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (err != ESP_OK) {
+        xSemaphoreGive(s_cfg_mutex);
+        return err;
+    }
+
+    gateway_net_config_t blob;
+    memset(&blob, 0, sizeof(blob));
+    size_t blob_len = sizeof(blob);
+    err = nvs_get_blob(h, NVS_KEY_NET_CFG, &blob, &blob_len);
+    nvs_close(h);
+    xSemaphoreGive(s_cfg_mutex);
+
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (err == ESP_ERR_NVS_INVALID_LENGTH || (err == ESP_OK && blob_len != sizeof(blob))) {
+        ESP_LOGW(TAG, "NVS gw_net blob size mismatch (%u != %u), ignoring",
+                 (unsigned)blob_len, (unsigned)sizeof(blob));
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    if (!net_config_is_valid(&blob)) {
+        ESP_LOGW(TAG, "NVS gw_net blob invalid (magic=0x%08lx ver=%u), falling back to defaults",
+                 (unsigned long)blob.magic, (unsigned)blob.version);
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    *out_cfg = blob;
+    ESP_LOGI(TAG, "Loaded NVS gw_net: has_wifi=%u ssid=%s has_mqtt=%u uri=%s",
+             (unsigned)out_cfg->has_wifi,
+             out_cfg->has_wifi ? out_cfg->wifi_ssid : "<default>",
+             (unsigned)out_cfg->has_mqtt,
+             out_cfg->has_mqtt ? out_cfg->mqtt.uri : "<default>");
+    return ESP_OK;
+}
+
+esp_err_t edge_net_config_save(const gateway_net_config_t *cfg)
+{
+    if (!cfg) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_cfg_mutex) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    gateway_net_config_t blob;
+    memset(&blob, 0, sizeof(blob));
+    blob.magic    = GW_NET_CFG_MAGIC;
+    blob.version  = GW_NET_CFG_VERSION;
+    blob.reserved = 0U;
+    blob.has_wifi = cfg->has_wifi ? 1U : 0U;
+    blob.has_mqtt = cfg->has_mqtt ? 1U : 0U;
+    if (blob.has_wifi) {
+        copy_cstr_zero_padded(blob.wifi_ssid, sizeof(blob.wifi_ssid), cfg->wifi_ssid);
+        copy_cstr_zero_padded(blob.wifi_pass, sizeof(blob.wifi_pass), cfg->wifi_pass);
+    }
+    if (blob.has_mqtt) {
+        copy_cstr_zero_padded(blob.mqtt.uri, sizeof(blob.mqtt.uri), cfg->mqtt.uri);
+        copy_cstr_zero_padded(blob.mqtt.client_id, sizeof(blob.mqtt.client_id), cfg->mqtt.client_id);
+    }
+    blob.crc32 = net_config_calc_crc(&blob);
+
+    xSemaphoreTake(s_cfg_mutex, portMAX_DELAY);
+    nvs_handle_t h = 0;
+    esp_err_t err = nvs_open(NVS_NS_NET, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        xSemaphoreGive(s_cfg_mutex);
+        return err;
+    }
+
+    gateway_net_config_t existing;
+    memset(&existing, 0, sizeof(existing));
+    size_t existing_len = sizeof(existing);
+    esp_err_t get_err = nvs_get_blob(h, NVS_KEY_NET_CFG, &existing, &existing_len);
+    if (get_err == ESP_OK &&
+        existing_len == sizeof(blob) &&
+        memcmp(&existing, &blob, sizeof(blob)) == 0) {
+        nvs_close(h);
+        xSemaphoreGive(s_cfg_mutex);
+        return ESP_OK;
+    }
+
+    err = nvs_set_blob(h, NVS_KEY_NET_CFG, &blob, sizeof(blob));
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    xSemaphoreGive(s_cfg_mutex);
+
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Saved NVS gw_net: has_wifi=%u ssid=%s has_mqtt=%u uri=%s",
+                 (unsigned)blob.has_wifi,
+                 blob.has_wifi ? blob.wifi_ssid : "<default>",
+                 (unsigned)blob.has_mqtt,
+                 blob.has_mqtt ? blob.mqtt.uri : "<default>");
+    }
+    return err;
+}
+
+esp_err_t edge_net_config_reset(void)
+{
+    if (!s_cfg_mutex) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    xSemaphoreTake(s_cfg_mutex, portMAX_DELAY);
+    nvs_handle_t h = 0;
+    esp_err_t err = nvs_open(NVS_NS_NET, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        xSemaphoreGive(s_cfg_mutex);
+        return err;
+    }
+
+    size_t existing_len = 0;
+    esp_err_t probe = nvs_get_blob(h, NVS_KEY_NET_CFG, NULL, &existing_len);
+    if (probe == ESP_ERR_NVS_NOT_FOUND) {
+        nvs_close(h);
+        xSemaphoreGive(s_cfg_mutex);
+        return ESP_OK;
+    }
+
+    err = nvs_erase_all(h);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    xSemaphoreGive(s_cfg_mutex);
+
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Reset NVS gw_net namespace");
+    }
     return err;
 }

@@ -213,5 +213,119 @@ class TestOtaSemverAntiDowngrade(unittest.TestCase):
         self.assertEqual(compare_fw_versions("2.0", "1.9.9"), 1)
 
 
+def evaluate_cmd_policy(
+    source: str,
+    cmd_obj: dict,
+    *,
+    window_type: str = "none",
+    prov_active: bool = False,
+    auth_verifier: CmdAuthVerifier | None = None,
+    time_synced: bool = True,
+    now_sec: int = 1732950000,
+) -> tuple[bool, str | None]:
+    """Mirror v1.4 §2.2.3 decoupled ingress auth & BLE command whitelist in main/cmd_handler.c.
+
+    CRITICAL: 'source' is determined strictly by the ingress entry point ('mqtt' vs 'ble')
+    and MUST ignore any 'source' field inside cmd_obj.
+    """
+    if source == "mqtt":
+        if auth_verifier is not None:
+            ok, err = auth_verifier.verify(cmd_obj, time_synced=time_synced, now_sec=now_sec)
+            if not ok:
+                return False, err
+
+    cmd = cmd_obj.get("cmd")
+    if not isinstance(cmd, str) or not cmd:
+        return False, "missing_cmd"
+
+    if source == "ble":
+        if cmd in ("ota", "rollback", "factory_reset"):
+            return False, "ble_cmd_forbidden"
+        if cmd in ("net_reset", "ble_unpair_all"):
+            if window_type != "physical":
+                return False, "PHYSICAL_WINDOW_REQUIRED"
+            return True, None
+        if cmd == "ble_adv":
+            en = cmd_obj.get("enable")
+            if not isinstance(en, bool):
+                return False, "invalid_ble_adv_param"
+            if en is True:
+                return False, "ble_cmd_forbidden"
+            return True, None
+        if cmd in ("get_status", "set_interval", "set_relay", "reboot"):
+            return True, None
+        return False, "unknown_cmd"
+
+    # MQTT ingress
+    if cmd in ("net_reset", "ble_unpair_all"):
+        return False, "unknown_cmd"
+    if cmd in ("ota", "rollback") and prov_active:
+        return False, "prov_in_progress"
+    if cmd in ("get_status", "set_interval", "set_relay", "reboot", "factory_reset", "ota", "rollback", "ble_adv"):
+        return True, None
+    return False, "unknown_cmd"
+
+
+class TestBleCmdPolicy(unittest.TestCase):
+    TEST_KEY = b"test-only-hmac-key-not-for-prod!"
+
+    def test_ble_whitelist_allows_ops_and_forbids_ota_rollback_factory_reset(self):
+        for allowed in ("get_status", "set_interval", "set_relay", "reboot"):
+            self.assertEqual(evaluate_cmd_policy("ble", {"cmd": allowed}), (True, None))
+
+        for forbidden in ("ota", "rollback", "factory_reset"):
+            self.assertEqual(
+                evaluate_cmd_policy("ble", {"cmd": forbidden}, window_type="physical"),
+                (False, "ble_cmd_forbidden"),
+            )
+
+    def test_ble_adv_only_allows_disable_from_ble(self):
+        self.assertEqual(evaluate_cmd_policy("ble", {"cmd": "ble_adv", "enable": False}), (True, None))
+        self.assertEqual(
+            evaluate_cmd_policy("ble", {"cmd": "ble_adv", "enable": True}, window_type="physical"),
+            (False, "ble_cmd_forbidden"),
+        )
+        self.assertEqual(evaluate_cmd_policy("mqtt", {"cmd": "ble_adv", "enable": True}), (True, None))
+
+    def test_physical_window_required_for_net_reset_and_unpair_all(self):
+        for cmd in ("net_reset", "ble_unpair_all"):
+            self.assertEqual(
+                evaluate_cmd_policy("ble", {"cmd": cmd}, window_type="none"),
+                (False, "PHYSICAL_WINDOW_REQUIRED"),
+            )
+            self.assertEqual(
+                evaluate_cmd_policy("ble", {"cmd": cmd}, window_type="remote"),
+                (False, "PHYSICAL_WINDOW_REQUIRED"),
+            )
+            self.assertEqual(
+                evaluate_cmd_policy("ble", {"cmd": cmd}, window_type="physical"),
+                (True, None),
+            )
+            # MQTT must never execute BLE physical-only commands
+            self.assertEqual(
+                evaluate_cmd_policy("mqtt", {"cmd": cmd}),
+                (False, "unknown_cmd"),
+            )
+
+    def test_json_source_spoofing_cannot_bypass_mqtt_hmac(self):
+        v = CmdAuthVerifier(self.TEST_KEY, auth_required=True)
+        forged = {"cmd": "reboot", "source": "ble"}
+        self.assertEqual(
+            evaluate_cmd_policy("mqtt", forged, auth_verifier=v),
+            (False, "auth_missing"),
+        )
+
+    def test_mqtt_ota_and_rollback_blocked_during_active_provisioning(self):
+        for cmd in ("ota", "rollback"):
+            self.assertEqual(
+                evaluate_cmd_policy("mqtt", {"cmd": cmd}, prov_active=True),
+                (False, "prov_in_progress"),
+            )
+            self.assertEqual(
+                evaluate_cmd_policy("mqtt", {"cmd": cmd}, prov_active=False),
+                (True, None),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

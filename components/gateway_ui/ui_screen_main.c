@@ -37,6 +37,8 @@ static lv_obj_t *s_lbl_light_val = NULL;
 static lv_obj_t *s_bar_light     = NULL;
 static lv_obj_t *s_lbl_cache     = NULL;
 static lv_obj_t *s_lbl_ip_sleep  = NULL;
+static lv_obj_t *s_passkey_mask  = NULL;
+static lv_obj_t *s_lbl_passkey   = NULL;
 
 static lv_obj_t *create_metric_card(lv_obj_t *parent, int y_pos,
                                     const char *title, lv_color_t accent,
@@ -301,4 +303,59 @@ void ui_screen_main_refresh_locked(void)
     }
 
     s_main_cache.initialized = true;
+}
+
+void ui_screen_main_set_passkey_locked(bool show, uint32_t passkey)
+{
+    if (!show) {
+        if (s_passkey_mask) {
+            lv_obj_set_hidden(s_passkey_mask, true);
+        }
+        return;
+    }
+
+    if (!s_passkey_mask) {
+        s_passkey_mask = lv_obj_create(lv_layer_top());
+        lv_obj_set_size(s_passkey_mask, LCD_H_RES, LCD_V_RES);
+        lv_obj_set_pos(s_passkey_mask, 0, 0);
+        lv_obj_set_style_bg_color(s_passkey_mask, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(s_passkey_mask, LV_OPA_70, 0);
+        lv_obj_set_style_border_width(s_passkey_mask, 0, 0);
+        lv_obj_set_style_radius(s_passkey_mask, 0, 0);
+        lv_obj_set_style_pad_all(s_passkey_mask, 0, 0);
+        lv_obj_set_scrollable(s_passkey_mask, false);
+
+        lv_obj_t *card = lv_obj_create(s_passkey_mask);
+        lv_obj_set_size(card, 212, 136);
+        lv_obj_center(card);
+        lv_obj_set_style_bg_color(card, COL_TOPBAR, 0);
+        lv_obj_set_style_border_color(card, COL_CYAN, 0);
+        lv_obj_set_style_border_width(card, 2, 0);
+        lv_obj_set_style_radius(card, 10, 0);
+        lv_obj_set_style_pad_all(card, 10, 0);
+        lv_obj_set_scrollable(card, false);
+
+        lv_obj_t *lbl_hdr = lv_label_create(card);
+        lv_label_set_text(lbl_hdr, "BLE PAIRING PASSKEY");
+        lv_obj_align(lbl_hdr, LV_ALIGN_TOP_MID, 0, 6);
+        lv_obj_set_style_text_font(lbl_hdr, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(lbl_hdr, COL_CYAN, 0);
+
+        s_lbl_passkey = lv_label_create(card);
+        lv_label_set_text(s_lbl_passkey, "000000");
+        lv_obj_center(s_lbl_passkey);
+        lv_obj_set_style_text_font(s_lbl_passkey, &lv_font_montserrat_28, 0);
+        lv_obj_set_style_text_color(s_lbl_passkey, COL_YELLOW, 0);
+
+        lv_obj_t *lbl_hint = lv_label_create(card);
+        lv_label_set_text(lbl_hint, "Enter code on phone");
+        lv_obj_align(lbl_hint, LV_ALIGN_BOTTOM_MID, 0, -6);
+        lv_obj_set_style_text_font(lbl_hint, &lv_font_montserrat_12, 0);
+        lv_obj_set_style_text_color(lbl_hint, COL_TEXT_MUTED, 0);
+    }
+
+    char code_buf[16];
+    snprintf(code_buf, sizeof(code_buf), "%06lu", (unsigned long)(passkey % 1000000U));
+    lv_label_set_text(s_lbl_passkey, code_buf);
+    lv_obj_set_hidden(s_passkey_mask, false);
 }

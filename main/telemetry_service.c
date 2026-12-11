@@ -2,15 +2,18 @@
 
 #include <stdatomic.h>
 #include <stdio.h>
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_task_wdt.h"
 #include "driver/gpio.h"
 #include "sdkconfig.h"
 
 #include "modbus_rtu.h"
+#include "edge_ota.h"
 #include "edge_storage.h"
 #include "net_mqtt.h"
 #include "gateway_ui.h"
@@ -34,6 +37,81 @@ static TaskHandle_t               s_sensor_task_handle      = NULL;
 static TaskHandle_t               s_mqtt_live_task_handle   = NULL;
 static TaskHandle_t               s_mqtt_upload_task_handle = NULL;
 static telemetry_self_test_hook_t s_self_test_hook          = NULL;
+static telemetry_ble_status_cb_t  s_ble_status_cb           = NULL;
+
+typedef struct {
+    bool initialized;
+    bool wifi_connected;
+    bool mqtt_connected;
+    bool relay_state;
+    char ota_state[16];
+} ble_crit_track_t;
+
+static const char *current_ota_state_str(void)
+{
+    edge_ota_state_t st = edge_ota_get_state();
+    if (st == EDGE_OTA_STATE_RUNNING) {
+        return "RUNNING";
+    }
+    if (st == EDGE_OTA_STATE_REBOOTING) {
+        return "REBOOTING";
+    }
+    if (edge_ota_is_pending_verify()) {
+        return "PENDING_VERIFY";
+    }
+    return "IDLE";
+}
+
+static void push_ble_status_snapshot(const gateway_telemetry_t *t,
+                                     bool periodic_dirty,
+                                     ble_crit_track_t *track)
+{
+    telemetry_ble_status_cb_t cb = s_ble_status_cb;
+    if (!cb || !t || !track) {
+        return;
+    }
+
+    bool wifi_ok  = net_mqtt_is_wifi_connected();
+    bool mqtt_ok  = net_mqtt_is_connected();
+    bool relay_on = modbus_get_relay_state();
+    const char *ota_str = current_ota_state_str();
+
+    bool critical = false;
+    if (track->initialized) {
+        if (wifi_ok != track->wifi_connected ||
+            mqtt_ok != track->mqtt_connected ||
+            relay_on != track->relay_state ||
+            strcmp(ota_str, track->ota_state) != 0) {
+            critical = true;
+        }
+    }
+
+    if (!critical && !periodic_dirty) {
+        return;
+    }
+
+    ble_status_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.wifi_connected     = wifi_ok;
+    snap.mqtt_connected     = mqtt_ok;
+    snap.relay_state        = relay_on;
+    snap.quality_mask       = t->quality_mask;
+    snap.temperature        = t->temperature;
+    snap.humidity           = t->humidity;
+    snap.light_lux          = (t->light_lux > 0.0f) ? (uint32_t)t->light_lux : 0U;
+    snap.cache_pending      = edge_cache_pending_count();
+    snap.internal_free_heap = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    strncpy(snap.ota_state, ota_str, sizeof(snap.ota_state) - 1U);
+
+    (void)cb(&snap, critical);
+
+    track->initialized    = true;
+    track->wifi_connected = wifi_ok;
+    track->mqtt_connected = mqtt_ok;
+    track->relay_state    = relay_on;
+    strncpy(track->ota_state, ota_str, sizeof(track->ota_state) - 1U);
+    track->ota_state[sizeof(track->ota_state) - 1U] = '\0';
+}
 
 static uint32_t task_stack_hwm_bytes(TaskHandle_t handle)
 {
@@ -184,6 +262,7 @@ static void mqtt_upload_task(void *arg)
 
     telemetry_record_t rec = {0};
     gateway_telemetry_t last_ui_telemetry = {0};
+    ble_crit_track_t ble_track = {0};
     char json_buf[128];
     char cached_buf[128];
     bool was_offline_caching = false;
@@ -212,6 +291,7 @@ static void mqtt_upload_task(void *arg)
             last_ui_telemetry.humidity     = rec.humidity;
             last_ui_telemetry.light_lux    = rec.light_lux;
             last_ui_telemetry.timestamp_ms = rec.timestamp_ms;
+            last_ui_telemetry.quality_mask = rec.quality_mask;
             ui_dirty = true;
 
             int len = format_telemetry_json(&rec, json_buf, sizeof(json_buf));
@@ -361,6 +441,8 @@ static void mqtt_upload_task(void *arg)
         if (ui_dirty) {
             push_ui_snapshot(&last_ui_telemetry);
         }
+        /* Non-blocking Core 0 BLE status push (coalesced periodic + high-priority transitions) */
+        push_ble_status_snapshot(&last_ui_telemetry, ui_dirty, &ble_track);
     }
 }
 
@@ -450,4 +532,9 @@ bool telemetry_service_ui_toggle_sim_offline(void)
     bool next_offline = !net_mqtt_is_sim_offline();
     net_mqtt_set_sim_offline(next_offline);
     return next_offline;
+}
+
+void telemetry_service_set_ble_status_cb(telemetry_ble_status_cb_t cb)
+{
+    s_ble_status_cb = cb;
 }

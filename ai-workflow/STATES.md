@@ -8,25 +8,28 @@
 
 | 模块 | 状态所有者 | 守护测试 / 验证方式 | 最近变更 |
 |---|---|---|---|
-| `net_mqtt` (QoS0/QoS1 异步入队、16 槽 PUBACK 环形匹配、SNTP 与 MQTTS) | `components/net_mqtt/net_mqtt.c` | `tests/test_c_host_suite.py` + `idf.py build` + Wokwi/MQTTX 手工验收 | v1.3-m2-mqtt-cmd / 2026-12-04 |
+| `net_mqtt` (QoS0/QoS1 异步入队、16 槽 PUBACK 环形匹配、上行闸门、`tx_id` 切换握手、SNTP 与 MQTTS) | `components/net_mqtt/net_mqtt.c` | `tests/test_c_host_suite.py` + `idf.py build` + Wokwi/MQTTX 手工验收 | v1.4-m1-netcfg / 2026-12-10 |
 | `cmd_auth` (下行指令 HMAC-SHA256 与防重放鉴权) | `main/cmd_auth.c` | `tests/test_cmd_auth.py` + 双配置 `idf.py build` | v1.3-m2-mqtt-cmd / 2026-12-04 |
-| `app_main` (双通道遥测、独立高优先级 `cmd_task`、OTA 自检与运行时诊断) | `main/app_main.c` | `tests/test_dual_channel_payload.py` + `tests/test_cmd_auth.py` + `tests/test_partition_layout.py` + `idf.py build` | v1.3-m2-mqtt-cmd / 2026-12-04 |
-| `gateway_ui` (ILI9341 LVGL 双页展示、两阶段无锁嵌套刷新与 10s 息屏) | `components/gateway_ui/gateway_ui.c` | `idf.py build` + Wokwi ILI9341/四键手工验收 | v1.3-m1-lock-ui / 2026-12-04 |
+| `app_main` (双通道遥测、认证解耦双入口 `cmd_task`、`"gw_net"` 回退加载、BLE/UI 编排与完整内存诊断) | `main/app_main.c` | `tests/test_dual_channel_payload.py` + `tests/test_cmd_auth.py` + `tests/test_partition_layout.py` + 双配置 `idf.py build` | v1.4-m4-cmd-prov / 2026-12-10 |
+| `gateway_ui` (ILI9341 LVGL 双页展示、PAGE 释放短按/长按 3s 维护回调、Passkey 覆盖层与 10s 息屏) | `components/gateway_ui/gateway_ui.c` | `idf.py build` + Wokwi ILI9341/四键手工验收 | v1.4-m3-ui-longpress / 2026-12-10 |
 | `modbus_rtu` (RS485 半双工互斥、离线从站退避与在线质量掩码) | `components/modbus_rtu/modbus_rtu.c` | `tests/test_modbus_protocol.py` + `tests/test_c_host_suite.py` + `idf.py build` | v1.3-m3-modbus-backoff / 2026-12-05 |
-| `edge_config` (NVS 参数与 `boot_id` 持久化) | `components/edge_storage/edge_config.c` | `tests/test_c_host_suite.py` + `idf.py build` | v1.3-m1-lock-ui / 2026-12-04 |
+| `edge_config` (NVS `"gw_cfg"` 业务参数、`"gw_net"` 原子网络 Blob 与 `boot_id` 持久化) | `components/edge_storage/edge_config.c` | `tests/test_c_host_suite.py` + `idf.py build` | v1.4-m1-netcfg / 2026-12-10 |
 | `edge_cache` (NOR Flash 紧凑缓存 v3、独立锁与无锁原子统计) | `components/edge_storage/edge_storage.c` | `tests/test_c_host_suite.py` | v1.3-m1-lock-ui / 2026-12-04 |
 | `edge_syslog` (NOR Flash 异步环形日志 v2、独立锁与原子在途刷盘) | `components/edge_storage/edge_syslog.c` | `tests/test_c_host_suite.py` + `idf.py build` | v1.3-m1-lock-ui / 2026-12-04 |
 | `edge_ota` (双分区 OTA、防降级与防变砖回滚) | `components/edge_ota/edge_ota.c` | `tests/test_cmd_auth.py` + 双配置 `idf.py build` + Wokwi/MQTT 手工验收 | m5-auth-tls-ota / 2026-11-30 |
+| `ble_gateway` (NimBLE LE SC-Only 安全传输、双 GATT 服务、Core 0 `ble_tx` 与禁用桩) | `components/ble_gateway/ble_gateway.c` | `tests/test_c_host_suite.py` (`ble_prov_core`) + 双配置 `idf.py build` + 真机手工验收 | v1.4-m3-ble-gateway / 2026-12-10 |
+| `prov_txn` (纯 C11 两阶段配网事务状态机、`tx_id`、前置互斥与错误码表) | `main/prov_txn.c` | `tests/test_c_host_suite.py` + 双配置 `idf.py build` | v1.4-m3-ble-gateway / 2026-12-10 |
+| `prov_worker` (Core 0 配网事务编排、上行闸门、`force_save`/`net_reset` 与物理窗投递) | `main/prov_worker.c` | `tests/test_c_host_suite.py` + 双配置 `idf.py build` + 真机手工验收 | v1.4-m4-cmd-prov / 2026-12-10 |
 
 ## 登记块
 
-### 模块: `net_mqtt` (QoS0/QoS1 异步入队、16 槽 PUBACK 环形匹配、SNTP 与 MQTTS)
-- Owner: `components/net_mqtt/net_mqtt.c`（单例 `s_mqtt_client` + `s_pub_mutex` + `s_puback_sem` + `s_puback_lock` + 16 槽 `s_puback_ring` + `s_broker_ack_seen` + `esp_netif_sntp`）
-- States: `IDLE`(未发布/无 in-flight `s_pending_msg_id == -1`) `IN_FLIGHT`(等待匹配 `msg_id` 的 `MQTT_EVENT_PUBLISHED`) `ABORTED`(断连/错误/模拟断网提前唤醒)；另维护 SNTP 对时状态（`net_mqtt_is_time_synced()`）与 Broker 交互确认标记（`net_mqtt_has_broker_ack()`）。
-- 并发/防重/取消/幂等: `net_mqtt_publish_qos0()` 与 `net_mqtt_publish()`（QoS1）均使用 `esp_mqtt_client_enqueue(..., store=true)` 绕开 `s_pub_mutex` 非阻塞入队；`net_mqtt_publish_qos1_sync()` 由 `s_pub_mutex` 序列化，发起新一轮同步发布前清空 16 槽 `s_puback_ring`，`s_puback_lock` 临界区内精确记录并消费 `msg_id`，彻底防止并发异步 QoS1 或超时迟到 PUBACK 覆写；识别 `mqtts://`/`wss://` 时自动挂载 `esp_crt_bundle_attach`；获 IP 后单次非阻塞启动 SNTP。
-- 恢复: `MQTT_EVENT_DISCONNECTED` / `MQTT_EVENT_ERROR` / `WIFI_EVENT_STA_DISCONNECTED` / `net_mqtt_set_sim_offline(true)` 立即调用 `abort_pending_puback()` 并清零 `s_broker_ack_seen`；重连进入 `MQTT_EVENT_CONNECTED` 时自动 QoS1 续订 `s_cmd_topic`，收到 `MQTT_EVENT_SUBSCRIBED` 或 `MQTT_EVENT_PUBLISHED` 后置位 `s_broker_ack_seen`。
-- 跃迁: `IDLE` + `publish_qos1_sync` -> `IN_FLIGHT`；`IN_FLIGHT` + `MQTT_EVENT_PUBLISHED(msg_id匹配)` -> `IDLE`(`ESP_OK`)；`IN_FLIGHT` + `DISCONNECTED/SIM_OFFLINE` -> `IDLE`(`ESP_ERR_INVALID_STATE`)；`IN_FLIGHT` + `ERROR` -> `IDLE`(`ESP_FAIL`)；`IN_FLIGHT` + 超时 -> `IDLE`(`ESP_ERR_TIMEOUT`)；`publish_qos0`/`publish` 无状态切换直接返回入队结果
-- 错误码: `ESP_ERR_INVALID_ARG`: 空指针或 `timeout_ms==0`；`ESP_ERR_INVALID_STATE`: 未联网/模拟断网/等待期间断连；`ESP_ERR_TIMEOUT`: 获取锁或等待 PUBACK 超时；`ESP_FAIL`: `esp_mqtt_client_publish`/`enqueue` 入队失败或 MQTT 错误
+### 模块: `net_mqtt` (QoS0/QoS1 异步入队、16 槽 PUBACK 环形匹配、上行闸门、`tx_id` 切换握手、SNTP 与 MQTTS)
+- Owner: `components/net_mqtt/net_mqtt.c`（单例 `s_mqtt_client` + `s_net_cfg_mutex` + `s_wifi_disc_sem` + `s_pub_mutex` + `s_puback_sem` + `s_puback_lock`/`s_diag_lock` + 16 槽 `s_puback_ring` + `_Atomic` `s_uplink_gate_open`/`s_switching`/`s_tx_id` + `s_broker_ack_seen` + `esp_netif_sntp`）
+- States: `IDLE`(未发布/无 in-flight `s_pending_msg_id == -1`) `IN_FLIGHT`(等待匹配 `msg_id` 的 `MQTT_EVENT_PUBLISHED`) `ABORTED`(断连/错误/模拟断网/关闸门提前唤醒)；切换态 `SWITCHING`(`s_switching==true` 抑制自动重连并等待主动断开消费)；上行闸门态 `GATE_OPEN`/`GATE_CLOSED`；另维护原始链路诊断 `net_mqtt_link_diag_t`（`tx_id`、`wifi_associated`、`got_ip`、`mqtt_connected`、`suback_received`、`last_wifi_reason`、`last_err`）、SNTP 对时状态（`net_mqtt_is_time_synced()`）与 Broker 交互确认标记（`net_mqtt_has_broker_ack()`）。
+- 并发/防重/取消/幂等: `net_mqtt_start()` 在 `esp_wifi_init()` 后显式调用 `esp_wifi_set_storage(WIFI_STORAGE_RAM)` 确保凭据永不落盘至 `nvs.net80211`；`net_mqtt_publish_qos0()`/`net_mqtt_publish()` 持 `s_net_cfg_mutex` 非阻塞入队（绕开 `s_pub_mutex`）并与 `net_mqtt_reconfigure()` 句柄销毁安全隔离；`net_mqtt_publish_qos1_sync()` 由 `s_pub_mutex` 序列化，16 槽 `s_puback_ring` 防并发/迟到 PUBACK 覆写；`net_mqtt_set_uplink_gate(false)` 关闭期间 `net_mqtt_is_connected()`/`net_mqtt_has_broker_ack()` 返回 `false` 并中止在途 PUBACK，`MQTT_EVENT_DATA` 丢弃下行指令，SUBSCRIBE/SUBACK 照常执行；`net_mqtt_reconfigure()` 按「置 `s_switching` → 任务上下文 `stop+destroy` 旧 MQTT 客户端 → `esp_wifi_disconnect()` 并 `<=500ms` 分片等待主动断开消费且喂 TWDT → `s_net_cfg_mutex` 更新快照与 `s_tx_id` 并 `esp_wifi_set_config()` → 清 `s_switching` 重连，`GOT_IP` 后以 `(void*)(uintptr_t)tx_id` 注册新 MQTT 客户端并忽略 `handler_args != s_tx_id` 旧事件」执行；日志严禁输出密码明文。
+- 恢复: `MQTT_EVENT_DISCONNECTED` / `MQTT_EVENT_ERROR` / `WIFI_EVENT_STA_DISCONNECTED` / `net_mqtt_set_sim_offline(true)` / `net_mqtt_set_uplink_gate(false)` 立即调用 `abort_pending_puback()`；Wi-Fi 断连 reason（`2/15/202/204` → `WIFI_AUTH_FAILED`、`201/210/211/212` → `WIFI_NO_AP_FOUND`）与 `esp_mqtt_error_codes_t`（DNS/TLS/AUTH/CONNECT_TIMEOUT）实时映射至 `net_mqtt_link_err_t`；重连进入 `MQTT_EVENT_CONNECTED` 时自动 QoS1 续订 `s_cmd_topic`。
+- 跃迁: `IDLE` + `publish_qos1_sync` -> `IN_FLIGHT`；`IN_FLIGHT` + `MQTT_EVENT_PUBLISHED(msg_id匹配)` -> `IDLE`(`ESP_OK`)；`IN_FLIGHT` + `DISCONNECTED/SIM_OFFLINE/GATE_CLOSED` -> `IDLE`(`ESP_ERR_INVALID_STATE`)；`IN_FLIGHT` + `ERROR` -> `IDLE`(`ESP_FAIL`)；`IN_FLIGHT` + 超时 -> `IDLE`(`ESP_ERR_TIMEOUT`)；`NORMAL` + `net_mqtt_reconfigure(tx_id)` -> `SWITCHING` -> `NORMAL(tx_id)`
+- 错误码: `ESP_ERR_INVALID_ARG`: 空指针/空 SSID 或 URI/`timeout_ms==0`；`ESP_ERR_INVALID_STATE`: 未初始化/未联网/模拟断网/上行闸门关闭/等待期间断连；`ESP_ERR_TIMEOUT`: 获取锁或等待 PUBACK 超时；`ESP_FAIL`: 入队失败或 MQTT 错误；链路诊断枚举 `net_mqtt_link_err_t`（`WIFI_AUTH_FAILED`、`WIFI_NO_AP_FOUND`、`WIFI_CONNECT_TIMEOUT`、`DHCP_TIMEOUT`、`MQTT_DNS_FAILED`、`MQTT_CONNECT_TIMEOUT`、`MQTT_TLS_FAILED`、`MQTT_AUTH_FAILED`）
 
 ### 模块: `cmd_auth` (下行指令 HMAC-SHA256 与防重放鉴权)
 - Owner: `main/cmd_auth.c`（只读 NVS `"gw_sec"/"cmd_hmac_key"` 密钥缓存 + 16 槽位 `nonce` 环形防重放表）
@@ -36,29 +39,37 @@
 - 跃迁: 收到指令 JSON -> 校验密钥/必填字段 -> 校验时间窗 -> 校验 `nonce` 重放 -> 校验 HMAC-SHA256 -> 记录 `nonce` 放行或返回错误码
 - 错误码: `auth_key_missing`(NVS 未灌装密钥)、`auth_missing`(缺少 `ts`/`nonce`/`sig`)、`auth_expired`(超出时间窗)、`auth_replay`(`nonce` 重放)、`auth_invalid_sig`(签名格式或 HMAC 校验失败)
 
-### 模块: `app_main` (双通道遥测、独立高优先级 `cmd_task`、OTA 自检与运行时诊断)
-- Owner: `main/app_main.c`（`s_live_queue` 深度 1 覆写、`s_history_queue` 深度 64 FIFO、`s_cmd_queue` 深度 16 / 384B；Core 0 独立高优先级 `cmd_task` prio 5 + `mqtt_live_task` prio 4 + `mqtt_upload_task` prio 4；`_Atomic uint32_t s_mqtt_pub_cnt`；复位原因与任务句柄诊断）
-- States: 每次采样生成同源 `(boot_id, seq)` 与传感器质量掩码 `"q"`：实时通道经 `mqtt_live_task` 非阻塞 QoS0 发往 `CONFIG_GATEWAY_MQTT_LIVE_TOPIC`；历史通道在断网或 `edge_cache_has_data()` 为真时经 `edge_cache_push_record()` 入 Flash 队尾；补传时按 `CONFIG_GATEWAY_HISTORY_BATCH_SIZE`（默认 `1` 保持单对象 JSON，`>1` 打包 JSON 数组）单次 QoS1 发布，仅在 PUBACK 后执行 `edge_cache_ack_n()`（v2 兼容期每轮外循环最多补传 1 条）。上电记录 `esp_reset_reason()` 至 `syslog` 并探测 `coredump` 分区；若为 `PENDING_VERIFY`，由 `ota_self_test_tick()` 监控四核心任务（`sensor_poll`、`mqtt_live`、`mqtt_upload`、`cmd_task`）心跳 + Wi-Fi + MQTT 连接 + Broker ACK（`net_mqtt_has_broker_ack()`）全部通过后确认有效。
-- 并发/防重/取消/幂等: `sensor_poll_task` 按绝对唤醒时刻推进采样节拍（`<= 500ms` 分片喂狗并响应 `s_poll_interval_ms` 动态调小），非阻塞写 `s_live_queue`（覆写）与 `s_history_queue`（深度 64，队满丢弃并记 `GW_LOG_WARN` + 累加 `s_cache_drop_cnt`）；`mqtt_upload_task` 在线无积压路径每轮外循环最多执行 1 次同步 `net_mqtt_publish_qos1_sync()` 即让回外循环避免饿死自检与 UI（离线/有积压仍连续吸干入 Flash）；`on_mqtt_cmd` 回调非阻塞 `xQueueSend(..., 0)` 解耦至独立 `cmd_task`（Core 0 prio 5, 5120B, `<= 500ms` 喂 TWDT）；常规 `cmd_ack` 与 `ota_result` 走异步 QoS1 `net_mqtt_publish()` 脱离 `s_pub_mutex`，`reboot`/`rollback` 显式保留同步 `net_mqtt_publish_qos1_sync()`；`get_status` 向后兼容返回 `reset_reason`、`min_free_heap`、`coredump_part` 与含 `cmd_task` 的各常驻任务 `stack_hwm`；各常驻任务均接入 TWDT(20s) 分片喂狗；`s_ota_self_test_done` 保证自检确认/超时回滚单次执行。
-- 恢复: 非法 JSON / 鉴权失败 / 未知 `cmd` / 参数越界不崩溃，回传 `{"ok":false,"err":"..."}` 并写脱敏 `syslog`；旧分区表经 OTA 升级缺少 `coredump` 分区时仅告警不崩溃；`reboot`/`rollback` 先同步等 PUBACK 发回执再延迟 500ms 并 `edge_syslog_flush(1000)` 后重启/回滚；自检超 `CONFIG_GATEWAY_OTA_SELF_TEST_TIMEOUT_S` 未通过触发回滚重启。
-- 跃迁: `MQTT_EVENT_DATA` -> `s_cmd_queue` -> `cmd_task` -> `cmd_auth_verify` -> `handle_single_command` -> 异步 `cmd_handler_publish_ack()`（`reboot`/`rollback` 同步 `cmd_handler_publish_ack_sync()`）；`ota` 异步完成后经 `on_ota_done` 上报 `cmd:"ota_result"`。
-- 错误码: JSON 回执 `err` 字段：`invalid_json`、`auth_key_missing`、`auth_missing`、`auth_expired`、`auth_replay`、`auth_invalid_sig`、`missing_cmd`、`interval_out_of_range`、`invalid_relay_state`、`unknown_cmd`、`nvs_save_failed`、`missing_url`、`invalid_url`、`pending_verify`、`ota_busy`、`ota_start_failed`、`same_version`、`downgrade_rejected`、`no_rollback_partition` 或 Modbus/OTA `esp_err_to_name()`
+### 模块: `app_main` (双通道遥测、认证解耦双入口 `cmd_task`、`"gw_net"` 回退加载、BLE/UI 编排与完整内存诊断)
+- Owner: `main/app_main.c` + `main/cmd_handler.c`（`s_live_queue` 深度 1 覆写、`s_history_queue` 深度 64 FIFO、`s_cmd_queue` 深度 16 / `cmd_message_t` 513B；Core 0 独立高优先级 `cmd_task` prio 5 / 6144B + `mqtt_live_task` prio 4 + `mqtt_upload_task` prio 4；启动优先 `edge_net_config_load()` 加载 `"gw_net"`，无有效配置回退编译默认并在 BLE 构建下首次启动自动开 `PHYSICAL` 窗口；接线 `gateway_ui` 长按 3s → `prov_worker`、`ble_gateway` Passkey → `gateway_ui`）
+- States: 控制面入口分 `CMD_SRC_MQTT`（走 `cmd_auth_verify()`）与 `CMD_SRC_BLE`（跳过 HMAC，走 LE SC 会话 + §2.2.3 命令白名单），`source` 仅由入口函数写入、严禁从 JSON 解析；双通道遥测由 Core 0 `mqtt_upload_task` 非阻塞推送周期与关键跃迁（Wi-Fi/MQTT 断连、继电器切换、OTA 状态变更）快照至 `ble_gateway_update_status()`（绝不阻塞 Core 1 `sensor_poll_task`）；`ota_self_test` 不受 BLE 连接状态阻塞，且试连期关闭上行闸门不放行离线缓存回放。
+- 并发/防重/取消/幂等: `cmd_handler_on_ble_cmd()` 非阻塞入队，队满返 `ESP_ERR_NO_MEM`（供 GATT 返 `BLE_ATT_ERR_INSUFFICIENT_RES`）；BLE 回执严禁 `cmd_task` 直调 NimBLE API，经回调投递 `ble_gateway_send_ops_ack()`（短回执 `Ops Ack` + 长结果如 `get_status` 置 `more:true` 写 `Ops Result` `<=1KB`，不含 `wifi_pass`）；BLE `reboot` 等待 `wait_ble_notify_tx()` 或超时后再重启；配网非 `IDLE` 时拒绝 MQTT `ota`/`rollback`（`prov_in_progress`）；`get_status` 向后兼容新增 `internal_free_heap`/`internal_min_free_heap`/`internal_largest_block`/`internal_dma_free_heap`/`psram_free_heap`/`ble_*`/`prov_state` 与 `stack_hwm.{prov_worker,ble_tx}`；MQTT 新增 `ble_adv` 开关 `REMOTE` 窗。
+- 恢复: 非法 JSON / 鉴权失败 / 越权指令 / 未知 `cmd` / 参数越界不崩溃，按来源回传 `{"ok":false,"err":"..."}` 并写脱敏 `syslog`；`ble_gateway_init()` 因内存不足跳过时系统正常无蓝牙运行；`reboot`/`rollback` 先等 PUBACK/`NOTIFY_TX` 再刷盘重启。
+- 跃迁: `MQTT_EVENT_DATA`/`BLE Ops Write` -> `s_cmd_queue(source)` -> `cmd_task` -> 入口鉴权/白名单 -> `handle_single_command` -> MQTT `cmd_ack` 或 BLE `Ops Ack/Result`
+- 错误码: 新增 `ble_cmd_forbidden`、`PHYSICAL_WINDOW_REQUIRED`、`prov_in_progress`、`ble_disabled`、`invalid_ble_adv_param`，其余保持向后兼容
 
-### 模块: `gateway_ui` (ILI9341 LVGL 双页展示、两阶段无锁嵌套刷新与 10s 息屏)
-- Owner: `components/gateway_ui/gateway_ui.c`（板级驱动 `ui_bsp.c`、主监控页 `ui_screen_main.c`、Syslog 页 `ui_screen_syslog.c`；Core 1 `esp_lvgl_port` 任务 + `ui_ctrl` 任务 + `s_state_mutex` + 脏检查渲染缓存；通过快照 `gateway_ui_state_t` 与 `gateway_ui_toggle_sim_offline_cb_t` 与网络层完全解耦）
-- States: `AWAKE_MAIN`(主监控页) `AWAKE_SYSLOG`(Syslog 倒序分页) `SLEEP`(10s 无操作黑屏+关背光/显示)
-- 并发/防重/取消/幂等: 4 颗物理按键（`NET=4, PAGE=5, UP=6, DN=7`）配置 `GPIO_INTR_NEGEDGE`，`IRAM_ATTR` ISR 仅发 `xTaskNotifyFromISR` 轻量通知至 Core 1 `ui_ctrl` 任务并做 40ms 软件消抖；`s_state_mutex` 保护状态快照与回调指针，保持 `lvgl_port_lock -> s_state_mutex` 锁顺序；Syslog 页严格采用两阶段刷新（先在 `lvgl_port_lock` 外调用 `ui_screen_syslog_fetch_snapshot()` 读 Flash 日志至局部快照，再持 `lvgl_port_lock` 调用 `ui_screen_syslog_render_locked()` 脏检查渲染），彻底消除 LVGL 锁与 Flash 锁嵌套；`gateway_ui_wake()` 幂等。
-- 恢复: 开启 `CONFIG_GATEWAY_LCD_DOUBLE_BUFFER` 时先检查内部 DMA RAM 最大连续空闲块，不足则告警并自动降级为单缓冲；息屏后任意按键或 `gateway_ui_wake()` 立即点亮显示与背光并恢复原页面；超过 `CONFIG_GATEWAY_SCREEN_SLEEP_SEC` 无操作自动息屏。
-- 跃迁: `AWAKE_MAIN`/`AWAKE_SYSLOG` + 空闲超时 `10s` -> `SLEEP`；`SLEEP` + 任意按键/唤醒 -> 原页唤醒；`AWAKE_MAIN` <-> `AWAKE_SYSLOG`(`PAGE` 键)
+### 模块: `prov_worker` (Core 0 配网事务编排、上行闸门、`force_save`/`net_reset` 与物理窗投递)
+- Owner: `main/prov_worker.c`（Core 0 `prov_worker` prio 4 / 5120B、有界队列 `s_prov_queue` 深度 4、独占持有 `prov_txn_t` 与 `s_active_cfg`、`_Atomic` `s_atomic_state`；仅在 `ble_gateway_is_enabled()==true` 时启动任务，默认 Wokwi 配置零额外栈开销）
+- States: 同步映射 `prov_txn` 八态（`IDLE` / `VALIDATING` / `TRIAL_CONNECTING` / `MQTT_VERIFIED` / `COMMIT` / `FORCE_COMMIT` / `ROLLBACK` / `RECOVERING`）
+- 并发/防重/取消/幂等: 接收三类非阻塞事件（`PROV_EV_SUBMIT`、`PROV_EV_OPEN_PHYSICAL_WINDOW`、`PROV_EV_NET_RESET`），队满返 `ESP_ERR_NO_MEM`；试连前调用 `net_mqtt_set_uplink_gate(false)` 防止未验证 Broker 误消费/删除离线缓存；轮询 `net_mqtt_get_link_diag()` 按 `200ms` 分片喂 TWDT 20s；核心状态只读查询（`prov_worker_is_active()`/`get_state_str()`）完全无锁。
+- 恢复: 试连命中链路错误/超时或 NVS 写入失败自动执行 `ROLLBACK -> RECOVERING` 恢复 `old_cfg` 快照，完成后（无论恢复与否）恢复打开上行闸门 `net_mqtt_set_uplink_gate(true)` 并推送 `Prov Status` Notify；`net_reset` 擦除 `"gw_net"` 并切回编译默认配置。
+- 跃迁: `IDLE` + `PROV_EV_SUBMIT` -> 试连/直写 -> `APPLIED`/`SAVED_UNVERIFIED` 或 `ROLLBACK -> RECOVERING -> FAILED`；`PROV_EV_OPEN_PHYSICAL_WINDOW` -> `ble_gateway_open_window(PHYSICAL, 0)`；`PROV_EV_NET_RESET` -> `edge_net_config_reset()` + `net_mqtt_reconfigure(defaults)`
+- 错误码: `ESP_ERR_NO_MEM`(队列满)、`ESP_ERR_INVALID_STATE`(未启用/未启动)、`ESP_ERR_INVALID_ARG`；事务错误码完整复用 `prov_txn`（§2.3.4）
+
+### 模块: `gateway_ui` (ILI9341 LVGL 双页展示、PAGE 释放短按/长按 3s 维护回调、Passkey 覆盖层与 10s 息屏)
+- Owner: `components/gateway_ui/gateway_ui.c`（板级驱动 `ui_bsp.c`、主监控页与 `lv_layer_top()` Passkey 覆盖层 `ui_screen_main.c`、Syslog 页 `ui_screen_syslog.c`；Core 1 `esp_lvgl_port` 任务 + `ui_ctrl` 任务 + `s_state_mutex` + 脏检查渲染缓存；通过 `gateway_ui_state_t`、`gateway_ui_toggle_sim_offline_cb_t` 与 `gateway_ui_maint_window_cb_t` 与网络/BLE 层完全解耦）
+- States: `AWAKE_MAIN`(主监控页) `AWAKE_SYSLOG`(Syslog 倒序分页) `SLEEP`(10s 无操作黑屏+关背光/显示)；独立覆盖层态 `PASSKEY_HIDDEN` / `PASSKEY_VISIBLE`(显示 6 位一次性 Passkey，显示期间暂缓自动息屏)
+- 并发/防重/取消/幂等: 4 颗物理按键（`NET=4, PAGE=5, UP=6, DN=7`）不改 `diagram.json` 引脚映射；NET/UP/DOWN 维持 `GPIO_INTR_NEGEDGE`，PAGE 键改为 `GPIO_INTR_ANYEDGE` 发独立位 `BTN_BIT_PAGE_EDGE`（保留 `BTN_BIT_PAGE` 给触摸按钮），`ui_ctrl` 在 100ms 节拍检测电平：按住 `<3s` 松开执行短按翻页/唤醒，按住满 `3s` 立即唤醒并锁外非阻塞触发一次 `s_maint_window_cb()`（松开不再翻页）；`gateway_ui_show_passkey()`/`clear_passkey()` 仅持 `s_state_mutex` 写入状态并 `xTaskNotify(BTN_BIT_PASSKEY_UPDATE)`，由 Core 1 `ui_ctrl` 统一执行唤醒与 `lvgl_port_lock -> ui_screen_main_set_passkey_locked()`，严格守住 `lvgl_port_lock -> s_state_mutex` 锁顺序与零 Flash 锁嵌套；Syslog 页继续采用两阶段刷新；`gateway_ui_wake()` 幂等。
+- 恢复: 开启 `CONFIG_GATEWAY_LCD_DOUBLE_BUFFER` 时先检查内部 DMA RAM 最大连续空闲块，不足则告警并自动降级为单缓冲；息屏后任意按键、`gateway_ui_wake()` 或 `gateway_ui_show_passkey()` 立即点亮显示与背光并恢复原页面；超过 `CONFIG_GATEWAY_SCREEN_SLEEP_SEC` 无操作且未显示 Passkey 时自动息屏。
+- 跃迁: `AWAKE_MAIN`/`AWAKE_SYSLOG` + 空闲超时 `10s` -> `SLEEP`；`SLEEP` + 任意按键/唤醒/`show_passkey` -> 原页唤醒；`AWAKE_MAIN` <-> `AWAKE_SYSLOG`(PAGE 短按释放或触摸)；PAGE 长按 `3s` -> 唤醒 + `s_maint_window_cb()`（不翻页）；`PASSKEY_HIDDEN` <-> `PASSKEY_VISIBLE`(`show_passkey`/`clear_passkey`)
 - 错误码: `ESP_ERR_NO_MEM`(`s_state_mutex` 创建失败)；`ESP_FAIL`(`lvgl_port_add_disp` 失败)；`ESP_ERR_INVALID_STATE`(面板未初始化调用 `ui_bsp_panel_disp_on_off`)
 
-### 模块: `edge_config` (NVS 参数与 `boot_id` 持久化)
-- Owner: `components/edge_storage/edge_config.c`（配置命名空间 `"gw_cfg"` 受独立 `s_cfg_mutex` 保护，与 `s_cache_mutex`/`s_syslog_mutex` 完全解耦；启动计数命名空间 `"gw_sys"` 由 `edge_storage.c` 存 `boot_id`）
-- States: `DEFAULTS`(首次启动/已执行 `factory_reset`) `PERSISTED`(已写入 NVS 并 `nvs_commit`)
-- 并发/防重/取消/幂等: `edge_storage_init()` 幂等初始化 NVS 并将 `"gw_sys"/"boot_id"` 单调加 1；`edge_config_save()` 仅在值发生变化时写入并提交，降低 Flash 磨损。
-- 恢复: `ESP_ERR_NVS_NO_FREE_PAGES`/`ESP_ERR_NVS_NEW_VERSION_FOUND` 自动擦除重建；`ESP_ERR_NVS_NOT_FOUND` 或非法范围自动回退默认值（`1000ms`、`relay=0`）；`factory_reset` 仅擦除 `"gw_cfg"`，不重置 `"gw_sys"` 的 `boot_id`。
-- 跃迁: `DEFAULTS` + `edge_config_save` -> `PERSISTED`；`PERSISTED` + `edge_config_reset` -> `DEFAULTS`
-- 错误码: `ESP_ERR_INVALID_ARG`(参数越界或空指针)、`ESP_ERR_INVALID_STATE`(未初始化)、底层 NVS 错误码；写失败时 `app_main` 返回 `cmd_ack` `err:"nvs_save_failed"` 并写 `GW_LOG_ERROR`
+### 模块: `edge_config` (NVS `"gw_cfg"` 业务参数、`"gw_net"` 原子网络 Blob 与 `boot_id` 持久化)
+- Owner: `components/edge_storage/edge_config.c`（业务配置命名空间 `"gw_cfg"` 与独立网络凭据命名空间 `"gw_net"` 单键 `"net_cfg"` 均受独立 `s_cfg_mutex` 保护，与 `s_cache_mutex`/`s_syslog_mutex` 完全解耦；启动计数命名空间 `"gw_sys"` 由 `edge_storage.c` 存 `boot_id`）
+- States: 业务配置 `DEFAULTS`(首次启动/已执行 `factory_reset`) / `PERSISTED`(已写入 NVS 并 `nvs_commit`)；网络配置 `NET_ABSENT`(无 `"gw_net"` 或损坏回退编译默认) / `NET_PERSISTED`(有效 `magic=0x47574E43`/`version=1`/`crc32` 308B 零隐式填充原子 Blob)
+- 并发/防重/取消/幂等: `edge_storage_init()` 幂等初始化 NVS 并将 `"gw_sys"/"boot_id"` 单调加 1；`edge_config_save()` 与 `edge_net_config_save()` 均在值/规范化 Blob 字节发生变化时才写入并 `nvs_commit()`，降低 Flash 磨损；`edge_net_config_save()` 构造前整体 `memset(0)` 确保确定性 CRC 与字节比较；日志严禁输出 `wifi_pass` 明文。
+- 恢复: `ESP_ERR_NVS_NO_FREE_PAGES`/`ESP_ERR_NVS_NEW_VERSION_FOUND` 自动擦除重建；`"gw_cfg"` 缺失或非法范围回退默认值（`1000ms`、`relay=0`）；`"gw_net"` 缺失、长度不符、`magic`/`version`/`crc32` 校验失败或字符串未 NUL 终止时返回 `ESP_ERR_NOT_FOUND` 并清零输出，调用方回退编译默认值；`edge_config_reset()`（`factory_reset`）仅擦除 `"gw_cfg"`，保留 `"gw_net"`、`"gw_sys"/"boot_id"` 与 `"gw_sec"`；`edge_net_config_reset()` 仅擦除 `"gw_net"`（已空时跳过提交）且不影响 `"gw_cfg"`。
+- 跃迁: `DEFAULTS` + `edge_config_save` -> `PERSISTED`；`PERSISTED` + `edge_config_reset` -> `DEFAULTS`；`NET_ABSENT` + `edge_net_config_save` -> `NET_PERSISTED`；`NET_PERSISTED` + `edge_net_config_reset` -> `NET_ABSENT`
+- 错误码: `ESP_ERR_INVALID_ARG`(参数越界或空指针)、`ESP_ERR_INVALID_STATE`(未初始化)、`ESP_ERR_NOT_FOUND`(`edge_net_config_load` 无有效配置或损坏回退)、底层 NVS 错误码；写失败时 `app_main` 返回 `cmd_ack` `err:"nvs_save_failed"` 并写 `GW_LOG_ERROR`
 
 ### 模块: `edge_cache` (NOR Flash 紧凑缓存 v3、独立锁与无锁原子统计)
 - Owner: `components/edge_storage/edge_storage.c`（自定义 `cache` 分区，v3 为 `32B` 定长槽位 / `128` 槽每扇区，v2 为 `128B` 定长槽位，独立 `s_cache_mutex` 保护，与 `s_syslog_mutex` 严禁嵌套）
@@ -91,6 +102,22 @@
 - 恢复: 读寄存器先收 3 字节帧头，遇 `func | 0x80` 异常响应仅补读 2 字节 CRC 即返回 `ESP_ERR_INVALID_RESPONSE` 并释放互斥锁；离线从站到期探测成功立即清零 `err_cnt` 与退避状态恢复正常轮询；`modbus_rtu_init()` 重置从站在线态、错误计数与退避状态。
 - 跃迁: `RS485_READY` + `read/write` -> 持锁事务 -> 正常/异常/超时/CRC错均经 `unlock` 释放 `s_bus_mutex`；`ONLINE` + 连续失败 5 次 -> `OFFLINE_BACKOFF`；`OFFLINE_BACKOFF` + 到期探测成功 -> `ONLINE`
 - 错误码: `ESP_ERR_INVALID_ARG`(空指针或寄存器数越界)、`ESP_ERR_TIMEOUT`(获取互斥锁或 UART 读取超时)、`ESP_ERR_INVALID_RESPONSE`(从站异常帧 `func|0x80` 或帧头不匹配)、`ESP_ERR_INVALID_CRC`(CRC16 校验失败)
+
+### 模块: `ble_gateway` (NimBLE LE SC-Only 安全传输、双 GATT 服务、Core 0 `ble_tx` 与禁用桩)
+- Owner: `components/ble_gateway/ble_gateway.c` + `ble_gatt_svr.c` + 纯 C11 `ble_prov_core.c`（独立 `s_ble_mutex`、高优先级控制 TX 队列 `s_ctrl_tx_queue` 深度 8、合并限流调度器 `ble_notify_sched_t`、Core 0 `ble_tx` 任务与 `s_notify_tx_sem`；零反向依赖 `net_mqtt`/`edge_storage`/`gateway_ui`/`main/`）
+- States: 启用态 `DISABLED`(`CONFIG_GATEWAY_BLE_ENABLE=n` 零开销桩或启动内存门限不足跳过) / `ENABLED`；维护窗口态 `BLE_WINDOW_NONE` / `BLE_WINDOW_REMOTE` / `BLE_WINDOW_PHYSICAL`；连接态 `DISCONNECTED` / `CONNECTED(conn_handle, conn_gen)`
+- 并发/防重/取消/幂等: `ble_gateway_init()` 先检查 `heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) >= CONFIG_GATEWAY_BLE_MIN_INTERNAL_BLOCK_KB`，不足则跳过返回 `ESP_ERR_NO_MEM` 不 abort；LE SC-Only（`DISPLAY_ONLY`、`sm_sc=1`、`sm_mitm=1`、`sm_bonding=1`、无静态 Passkey），仅 `PHYSICAL` 窗口允许新配对/重复配对并以 `esp_random()` 生成 6 位一次性 Passkey 经 `passkey_display_cb` 显示；`REMOTE` 窗口可升级为 `PHYSICAL`，反之不可；GATT Write 回调非阻塞，超长返 `BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN`，队满返回 `BLE_ATT_ERR_INSUFFICIENT_RES`；Core 0 `ble_tx` 任务每 `<=500ms` 喂 TWDT 20s，校验 `(conn_handle, conn_gen)`、CCCD 与实测 `ble_att_mtu - 3` 后调用 `ble_gatts_notify_custom()`（低 MTU 23B 自动降级合法短 JSON 防截断），并支持 `ble_gateway_wait_notify_tx()` 等待 `BLE_GAP_EVENT_NOTIFY_TX`；严禁打印 `Prov Write` 原文。
+- 恢复: 配对结束、断连或窗口关闭立即清除 Passkey；窗口到期仅停广播与新配对，不强断已认证连接；连接断开后若窗口仍未到期自动恢复广播；`ble_gateway_unpair_all()` 清除全部绑定并断开当前连接。
+- 跃迁: `BLE_WINDOW_NONE` + `open_window(REMOTE/PHYSICAL)` -> 开启广播；`REMOTE` + `open_window(PHYSICAL)` -> `PHYSICAL`；窗口到期/`close_window()` -> `BLE_WINDOW_NONE`；`CONNECT` -> 递增 `conn_gen` + MTU Exchange(247B)；`DISCONNECT` -> 清理 CCCD 并按窗口态恢复广播
+- 错误码: `ESP_ERR_NO_MEM`(内部连续块不足跳过初始化 / 控制 TX 队列满)、`ESP_ERR_INVALID_STATE`(未启用或尝试从 `PHYSICAL` 降级 `REMOTE`)、`ESP_ERR_INVALID_ARG`、`ESP_ERR_TIMEOUT`(`wait_notify_tx` 或取锁超时)；GATT 层 `BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN`、`BLE_ATT_ERR_INSUFFICIENT_RES`、`BLE_ATT_ERR_INSUFFICIENT_AUTHEN`
+
+### 模块: `prov_txn` (纯 C11 两阶段配网事务状态机、`tx_id`、前置互斥与错误码表)
+- Owner: `main/prov_txn.c`（纯 C11 零 ESP-IDF/NimBLE 依赖，维护 `prov_txn_t` 状态、单调 `tx_id`、旧配置快照 `old_cfg` 与目标配置 `target_cfg`）
+- States: `IDLE` / `VALIDATING` / `TRIAL_CONNECTING` / `MQTT_VERIFIED` / `COMMIT` / `FORCE_COMMIT` / `ROLLBACK` / `RECOVERING`
+- 并发/防重/取消/幂等: 由 Core 0 `prov_worker` 单线程独占驱动；非 `IDLE` 时重入 `prov_txn_begin()` 返回 `PROV_ERR_PROV_BUSY` 且不破坏现役事务；`prov_txn_on_link_update()` 严格忽略 `diag->tx_id != txn->tx_id` 的旧链路事件；`prov_txn_format_status_json()` 按实测 `att_mtu` 自动防截断（23B 降级 `<=15B` 合法 JSON）。
+- 恢复: `TRIAL_CONNECTING` 命中 Wi-Fi/MQTT 错误或超时、或 `COMMIT` 写入 NVS 失败均转 `ROLLBACK`，调用 `prov_txn_start_recovery()` 分配新 `tx_id` 进入 `RECOVERING` 恢复旧网快照，恢复成功或超时后回到 `IDLE` 并通知开上行闸门（`recovered=true/false`）。
+- 跃迁: `IDLE` + `begin(合法)` -> `TRIAL_CONNECTING`(或 `PHYSICAL`+`force_save` -> `FORCE_COMMIT`)；`TRIAL_CONNECTING` + `GOT_IP&&MQTT&&SUBACK` -> `MQTT_VERIFIED` -> `COMMIT` -> `IDLE`(`APPLIED`)；`TRIAL_CONNECTING`/`COMMIT` + 失败 -> `ROLLBACK` -> `RECOVERING` -> `IDLE`(`FAILED`)
+- 错误码: 严格对齐 `specs/v1.4/design.md §2.3.4`（`INVALID_*`、`WINDOW_REQUIRED`、`PHYSICAL_WINDOW_REQUIRED`、`PROV_BUSY`、`OTA_PENDING_VERIFY`、`OTA_IN_PROGRESS`、`SIM_OFFLINE`、`WIFI_*`、`DHCP_TIMEOUT`、`MQTT_*`、`NVS_COMMIT_FAILED`）
 
 ## 登记模板（按需追加）
 

@@ -62,10 +62,41 @@ class TestHostCSuite(unittest.TestCase):
                 "Install gcc/clang/MinGW-w64 or set HOST_CC to run the host C suite."
             )
 
+        idf_path_env = os.environ.get("IDF_PATH", "").strip()
+        if not idf_path_env:
+            self.fail(
+                "IDF_PATH environment variable is not set. "
+                "Set IDF_PATH (or initialize ESP-IDF) so host C tests can compile "
+                "$IDF_PATH/components/json/cJSON/cJSON.c."
+            )
+        cjson_dir = Path(idf_path_env) / "components" / "json" / "cJSON"
+        cjson_src = cjson_dir / "cJSON.c"
+        if not cjson_src.is_file():
+            self.fail(f"ESP-IDF cJSON source not found at: {cjson_src}")
+
         with tempfile.TemporaryDirectory(prefix="gw_host_c_") as tmp:
             tmp_path = Path(tmp)
             inc_dir = tmp_path / "shim_inc"
             _write_forwarding_headers(inc_dir)
+
+            cjson_obj = tmp_path / "cJSON.o"
+            cjson_cmd = [
+                cc,
+                "-std=c11",
+                "-O2",
+                f"-I{cjson_dir}",
+                "-c",
+                str(cjson_src),
+                "-o",
+                str(cjson_obj),
+            ]
+            cjson_res = subprocess.run(cjson_cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(
+                cjson_res.returncode,
+                0,
+                f"cJSON compilation failed:\nCMD: {' '.join(cjson_cmd)}\n"
+                f"STDOUT:\n{cjson_res.stdout}\nSTDERR:\n{cjson_res.stderr}",
+            )
 
             exe_name = "test_host_runner.exe" if os.name == "nt" else "test_host_runner"
             exe_path = tmp_path / exe_name
@@ -78,6 +109,8 @@ class TestHostCSuite(unittest.TestCase):
                 ROOT / "components" / "edge_storage" / "edge_syslog.c",
                 ROOT / "components" / "edge_storage" / "edge_cache_v3_codec.c",
                 ROOT / "components" / "modbus_rtu" / "modbus_rtu.c",
+                ROOT / "components" / "ble_gateway" / "ble_prov_core.c",
+                ROOT / "main" / "prov_txn.c",
             ]
             cmd = [
                 cc,
@@ -88,11 +121,15 @@ class TestHostCSuite(unittest.TestCase):
                 "-Werror",
                 f"-I{inc_dir}",
                 f"-I{HOST_C_DIR}",
+                f"-I{cjson_dir}",
                 f"-I{ROOT / 'components' / 'edge_storage' / 'include'}",
                 f"-I{ROOT / 'components' / 'edge_storage' / 'priv_include'}",
                 f"-I{ROOT / 'components' / 'modbus_rtu' / 'include'}",
                 f"-I{ROOT / 'components' / 'net_mqtt'}",
+                f"-I{ROOT / 'components' / 'ble_gateway' / 'include'}",
+                f"-I{ROOT / 'main'}",
                 *[str(s) for s in sources],
+                str(cjson_obj),
                 "-lm",
                 "-o",
                 str(exe_path),
