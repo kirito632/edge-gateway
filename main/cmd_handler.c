@@ -25,8 +25,6 @@ static const char *TAG = "cmd_handler";
 
 #define POLL_INTERVAL_MIN_MS  GW_CFG_POLL_INTERVAL_MIN_MS
 #define POLL_INTERVAL_MAX_MS  GW_CFG_POLL_INTERVAL_MAX_MS
-#define RELAY_SLAVE_ADDR      0x01
-#define RELAY_REG_ADDR        0x0010
 #define CMD_QUEUE_DEPTH       16U
 #define CMD_TASK_STACK_BYTES  6144U
 #define CMD_TASK_PRIORITY     5
@@ -348,7 +346,7 @@ static void handle_single_command(const cmd_message_t *msg)
                         edge_syslog_write(GW_LOG_WARN, "CMD err: relay state");
                     } else {
                         esp_err_t werr = modbus_write_single_register(
-                            RELAY_SLAVE_ADDR, RELAY_REG_ADDR, (uint16_t)target_state);
+                            MODBUS_RELAY_SLAVE_ADDR, MODBUS_RELAY_REG_ADDR, (uint16_t)target_state);
                         if (werr == ESP_OK) {
                             esp_err_t serr = persist_current_config();
                             if (serr == ESP_OK) {
@@ -377,7 +375,7 @@ static void handle_single_command(const cmd_message_t *msg)
                             s_ctx.set_poll_interval_ms(def_cfg.poll_interval_ms);
                         }
                         (void)modbus_write_single_register(
-                            RELAY_SLAVE_ADDR, RELAY_REG_ADDR, def_cfg.relay_state ? 1 : 0);
+                            MODBUS_RELAY_SLAVE_ADDR, MODBUS_RELAY_REG_ADDR, def_cfg.relay_state ? 1 : 0);
                         cJSON_AddBoolToObject(ack, "ok", true);
                         cJSON_AddNumberToObject(ack, "interval_ms", (double)def_cfg.poll_interval_ms);
                         cJSON_AddNumberToObject(ack, "relay", modbus_get_relay_state() ? 1 : 0);
@@ -432,7 +430,11 @@ static void handle_single_command(const cmd_message_t *msg)
                         }
                     }
                 } else if (strcmp(cmd, "net_reset") == 0) {
-                    if (!s_ctx.request_net_reset) {
+                    if (s_ctx.is_prov_active && s_ctx.is_prov_active()) {
+                        cJSON_AddBoolToObject(ack, "ok", false);
+                        cJSON_AddStringToObject(ack, "err", "prov_in_progress");
+                        edge_syslog_write(GW_LOG_WARN, "BLE CMD net_reset blocked: prov_in_progress");
+                    } else if (!s_ctx.request_net_reset) {
                         cJSON_AddBoolToObject(ack, "ok", false);
                         cJSON_AddStringToObject(ack, "err", "not_supported");
                     } else {
@@ -498,6 +500,20 @@ static void handle_single_command(const cmd_message_t *msg)
                                             s_ctx.get_reset_reason_str ? s_ctx.get_reset_reason_str() : "unknown");
                     cJSON_AddBoolToObject(ack, "coredump_part",
                                           s_ctx.is_coredump_part_found ? s_ctx.is_coredump_part_found() : false);
+                    cmd_coredump_summary_t cd_sum;
+                    memset(&cd_sum, 0, sizeof(cd_sum));
+                    bool cd_valid = (s_ctx.get_coredump_summary && s_ctx.get_coredump_summary(&cd_sum));
+                    cJSON_AddBoolToObject(ack, "coredump_valid", cd_valid);
+                    if (cd_valid) {
+                        cJSON *crash_obj = cJSON_AddObjectToObject(ack, "last_crash");
+                        if (crash_obj) {
+                            char pc_buf[16];
+                            snprintf(pc_buf, sizeof(pc_buf), "0x%08lx", (unsigned long)cd_sum.pc);
+                            cJSON_AddStringToObject(crash_obj, "task", cd_sum.task);
+                            cJSON_AddStringToObject(crash_obj, "pc", pc_buf);
+                            cJSON_AddNumberToObject(crash_obj, "cause", (double)cd_sum.cause);
+                        }
+                    }
                     cJSON_AddBoolToObject(ack, "time_synced", net_mqtt_is_time_synced());
                     cJSON_AddNumberToObject(ack, "epoch_s", (double)net_mqtt_get_epoch_sec());
                     cJSON_AddBoolToObject(ack, "cmd_auth_required", CMD_AUTH_REQUIRED_FLAG ? true : false);

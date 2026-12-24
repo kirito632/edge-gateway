@@ -154,9 +154,34 @@ esp_err_t edge_config_reset(gateway_config_t *out_defaults)
     return err;
 }
 
+/* Legacy v1 network config blob (308B) for lossless upgrade load */
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t reserved;
+    char     wifi_ssid[33];
+    char     wifi_pass[65];
+    struct {
+        char uri[128];
+        char client_id[64];
+    } mqtt;
+    uint8_t  has_wifi;
+    uint8_t  has_mqtt;
+    uint8_t  pad[4];
+    uint32_t crc32;
+} gateway_net_config_v1_t;
+
+_Static_assert(offsetof(gateway_net_config_v1_t, crc32) == 304, "net_cfg v1 layout");
+_Static_assert(sizeof(gateway_net_config_v1_t) == 308, "net_cfg v1 size");
+
 static uint32_t net_config_calc_crc(const gateway_net_config_t *cfg)
 {
     return esp_rom_crc32_le(0, (const uint8_t *)cfg, offsetof(gateway_net_config_t, crc32));
+}
+
+static uint32_t net_config_v1_calc_crc(const gateway_net_config_v1_t *cfg)
+{
+    return esp_rom_crc32_le(0, (const uint8_t *)cfg, offsetof(gateway_net_config_v1_t, crc32));
 }
 
 static void copy_cstr_zero_padded(char *dst, size_t dst_size, const char *src)
@@ -182,10 +207,29 @@ static bool net_config_is_valid(const gateway_net_config_t *cfg)
     if (cfg->wifi_ssid[sizeof(cfg->wifi_ssid) - 1U] != '\0' ||
         cfg->wifi_pass[sizeof(cfg->wifi_pass) - 1U] != '\0' ||
         cfg->mqtt.uri[sizeof(cfg->mqtt.uri) - 1U] != '\0' ||
-        cfg->mqtt.client_id[sizeof(cfg->mqtt.client_id) - 1U] != '\0') {
+        cfg->mqtt.client_id[sizeof(cfg->mqtt.client_id) - 1U] != '\0' ||
+        cfg->mqtt.username[sizeof(cfg->mqtt.username) - 1U] != '\0' ||
+        cfg->mqtt.password[sizeof(cfg->mqtt.password) - 1U] != '\0') {
         return false;
     }
     return net_config_calc_crc(cfg) == cfg->crc32;
+}
+
+static bool net_config_v1_is_valid(const gateway_net_config_v1_t *cfg)
+{
+    if (!cfg) {
+        return false;
+    }
+    if (cfg->magic != GW_NET_CFG_MAGIC || cfg->version != GW_NET_CFG_VERSION_V1) {
+        return false;
+    }
+    if (cfg->wifi_ssid[sizeof(cfg->wifi_ssid) - 1U] != '\0' ||
+        cfg->wifi_pass[sizeof(cfg->wifi_pass) - 1U] != '\0' ||
+        cfg->mqtt.uri[sizeof(cfg->mqtt.uri) - 1U] != '\0' ||
+        cfg->mqtt.client_id[sizeof(cfg->mqtt.client_id) - 1U] != '\0') {
+        return false;
+    }
+    return net_config_v1_calc_crc(cfg) == cfg->crc32;
 }
 
 esp_err_t edge_net_config_load(gateway_net_config_t *out_cfg)
@@ -212,37 +256,80 @@ esp_err_t edge_net_config_load(gateway_net_config_t *out_cfg)
         return err;
     }
 
-    gateway_net_config_t blob;
-    memset(&blob, 0, sizeof(blob));
-    size_t blob_len = sizeof(blob);
-    err = nvs_get_blob(h, NVS_KEY_NET_CFG, &blob, &blob_len);
-    nvs_close(h);
-    xSemaphoreGive(s_cfg_mutex);
-
+    size_t blob_len = 0U;
+    err = nvs_get_blob(h, NVS_KEY_NET_CFG, NULL, &blob_len);
     if (err == ESP_ERR_NVS_NOT_FOUND) {
-        return ESP_ERR_NOT_FOUND;
-    }
-    if (err == ESP_ERR_NVS_INVALID_LENGTH || (err == ESP_OK && blob_len != sizeof(blob))) {
-        ESP_LOGW(TAG, "NVS gw_net blob size mismatch (%u != %u), ignoring",
-                 (unsigned)blob_len, (unsigned)sizeof(blob));
+        nvs_close(h);
+        xSemaphoreGive(s_cfg_mutex);
         return ESP_ERR_NOT_FOUND;
     }
     if (err != ESP_OK) {
+        nvs_close(h);
+        xSemaphoreGive(s_cfg_mutex);
         return err;
     }
 
-    if (!net_config_is_valid(&blob)) {
-        ESP_LOGW(TAG, "NVS gw_net blob invalid (magic=0x%08lx ver=%u), falling back to defaults",
-                 (unsigned long)blob.magic, (unsigned)blob.version);
+    if (blob_len == sizeof(gateway_net_config_t)) {
+        gateway_net_config_t blob;
+        memset(&blob, 0, sizeof(blob));
+        size_t rd_len = sizeof(blob);
+        err = nvs_get_blob(h, NVS_KEY_NET_CFG, &blob, &rd_len);
+        nvs_close(h);
+        xSemaphoreGive(s_cfg_mutex);
+
+        if (err != ESP_OK || rd_len != sizeof(blob) || !net_config_is_valid(&blob)) {
+            ESP_LOGW(TAG, "NVS gw_net v2 blob invalid (magic=0x%08lx ver=%u), falling back to defaults",
+                     (unsigned long)blob.magic, (unsigned)blob.version);
+            memset(&blob, 0, sizeof(blob));
+            return (err == ESP_OK || err == ESP_ERR_NVS_INVALID_LENGTH) ? ESP_ERR_NOT_FOUND : err;
+        }
+        *out_cfg = blob;
+        memset(&blob, 0, sizeof(blob));
+    } else if (blob_len == sizeof(gateway_net_config_v1_t)) {
+        gateway_net_config_v1_t v1;
+        memset(&v1, 0, sizeof(v1));
+        size_t rd_len = sizeof(v1);
+        err = nvs_get_blob(h, NVS_KEY_NET_CFG, &v1, &rd_len);
+        nvs_close(h);
+        xSemaphoreGive(s_cfg_mutex);
+
+        if (err != ESP_OK || rd_len != sizeof(v1) || !net_config_v1_is_valid(&v1)) {
+            ESP_LOGW(TAG, "NVS gw_net v1 blob invalid (magic=0x%08lx ver=%u), falling back to defaults",
+                     (unsigned long)v1.magic, (unsigned)v1.version);
+            memset(&v1, 0, sizeof(v1));
+            return (err == ESP_OK || err == ESP_ERR_NVS_INVALID_LENGTH) ? ESP_ERR_NOT_FOUND : err;
+        }
+
+        /* Upgrade v1 -> v2 in RAM without writing NVS (avoid unnecessary flash wear) */
+        out_cfg->magic    = GW_NET_CFG_MAGIC;
+        out_cfg->version  = GW_NET_CFG_VERSION;
+        out_cfg->reserved = 0U;
+        out_cfg->has_wifi = v1.has_wifi ? 1U : 0U;
+        out_cfg->has_mqtt = v1.has_mqtt ? 1U : 0U;
+        if (out_cfg->has_wifi) {
+            copy_cstr_zero_padded(out_cfg->wifi_ssid, sizeof(out_cfg->wifi_ssid), v1.wifi_ssid);
+            copy_cstr_zero_padded(out_cfg->wifi_pass, sizeof(out_cfg->wifi_pass), v1.wifi_pass);
+        }
+        if (out_cfg->has_mqtt) {
+            copy_cstr_zero_padded(out_cfg->mqtt.uri, sizeof(out_cfg->mqtt.uri), v1.mqtt.uri);
+            copy_cstr_zero_padded(out_cfg->mqtt.client_id, sizeof(out_cfg->mqtt.client_id), v1.mqtt.client_id);
+        }
+        out_cfg->crc32 = net_config_calc_crc(out_cfg);
+        memset(&v1, 0, sizeof(v1));
+        ESP_LOGI(TAG, "Upgraded legacy NVS gw_net v1 (308B) to v2 in RAM");
+    } else {
+        nvs_close(h);
+        xSemaphoreGive(s_cfg_mutex);
+        ESP_LOGW(TAG, "NVS gw_net blob size mismatch (%u), ignoring", (unsigned)blob_len);
         return ESP_ERR_NOT_FOUND;
     }
 
-    *out_cfg = blob;
-    ESP_LOGI(TAG, "Loaded NVS gw_net: has_wifi=%u ssid=%s has_mqtt=%u uri=%s",
+    ESP_LOGI(TAG, "Loaded NVS gw_net: has_wifi=%u ssid=%s has_mqtt=%u uri=%s mqtt_auth=%u",
              (unsigned)out_cfg->has_wifi,
              out_cfg->has_wifi ? out_cfg->wifi_ssid : "<default>",
              (unsigned)out_cfg->has_mqtt,
-             out_cfg->has_mqtt ? out_cfg->mqtt.uri : "<default>");
+             out_cfg->has_mqtt ? out_cfg->mqtt.uri : "<default>",
+             (unsigned)(out_cfg->has_mqtt && out_cfg->mqtt.username[0] != '\0'));
     return ESP_OK;
 }
 
@@ -269,6 +356,8 @@ esp_err_t edge_net_config_save(const gateway_net_config_t *cfg)
     if (blob.has_mqtt) {
         copy_cstr_zero_padded(blob.mqtt.uri, sizeof(blob.mqtt.uri), cfg->mqtt.uri);
         copy_cstr_zero_padded(blob.mqtt.client_id, sizeof(blob.mqtt.client_id), cfg->mqtt.client_id);
+        copy_cstr_zero_padded(blob.mqtt.username, sizeof(blob.mqtt.username), cfg->mqtt.username);
+        copy_cstr_zero_padded(blob.mqtt.password, sizeof(blob.mqtt.password), cfg->mqtt.password);
     }
     blob.crc32 = net_config_calc_crc(&blob);
 
@@ -277,6 +366,7 @@ esp_err_t edge_net_config_save(const gateway_net_config_t *cfg)
     esp_err_t err = nvs_open(NVS_NS_NET, NVS_READWRITE, &h);
     if (err != ESP_OK) {
         xSemaphoreGive(s_cfg_mutex);
+        memset(&blob, 0, sizeof(blob));
         return err;
     }
 
@@ -289,8 +379,11 @@ esp_err_t edge_net_config_save(const gateway_net_config_t *cfg)
         memcmp(&existing, &blob, sizeof(blob)) == 0) {
         nvs_close(h);
         xSemaphoreGive(s_cfg_mutex);
+        memset(&existing, 0, sizeof(existing));
+        memset(&blob, 0, sizeof(blob));
         return ESP_OK;
     }
+    memset(&existing, 0, sizeof(existing));
 
     err = nvs_set_blob(h, NVS_KEY_NET_CFG, &blob, sizeof(blob));
     if (err == ESP_OK) {
@@ -300,12 +393,14 @@ esp_err_t edge_net_config_save(const gateway_net_config_t *cfg)
     xSemaphoreGive(s_cfg_mutex);
 
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "Saved NVS gw_net: has_wifi=%u ssid=%s has_mqtt=%u uri=%s",
+        ESP_LOGI(TAG, "Saved NVS gw_net v2: has_wifi=%u ssid=%s has_mqtt=%u uri=%s mqtt_auth=%u",
                  (unsigned)blob.has_wifi,
                  blob.has_wifi ? blob.wifi_ssid : "<default>",
                  (unsigned)blob.has_mqtt,
-                 blob.has_mqtt ? blob.mqtt.uri : "<default>");
+                 blob.has_mqtt ? blob.mqtt.uri : "<default>",
+                 (unsigned)(blob.has_mqtt && blob.mqtt.username[0] != '\0'));
     }
+    memset(&blob, 0, sizeof(blob));
     return err;
 }
 

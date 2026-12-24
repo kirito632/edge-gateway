@@ -5,6 +5,9 @@
 #include "net_mqtt_puback_ring.h"
 #include "ble_prov_core.h"
 #include "prov_txn.h"
+#include "cmd_auth.h"
+#include "cJSON.h"
+#include "mbedtls/md.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -664,24 +667,24 @@ static void test_modbus_offline_backoff_and_recovery(void)
         modbus_poll_all(&tel);
     }
     ASSERT_EQ_U32(shim_uart_tx_count(), 10U, "5 cycles * 2 slaves == 10 TX");
-    ASSERT_EQ_U32((uint32_t)((esp_timer_get_time() - t_before) / 1000LL), 500U,
-                  "5 cycles * 2 slaves * 50ms == 500ms");
+    ASSERT_EQ_U32((uint32_t)((esp_timer_get_time() - t_before) / 1000LL), 100U,
+                  "5 cycles * 2 slaves * 10ms == 100ms");
     ASSERT_EQ_U32(tel.quality_mask, 0x00U, "both slaves offline after 5 failures");
 
-    /* 2. Next 2 cycles must skip UART TX and skip 50ms inter-frame vTaskDelay */
+    /* 2. Next 2 cycles must skip UART TX and skip 10ms inter-frame vTaskDelay */
     t_before = esp_timer_get_time();
     modbus_poll_all(&tel);
     modbus_poll_all(&tel);
     ASSERT_EQ_U32(shim_uart_tx_count(), 10U, "backoff skips UART TX for 2 cycles");
     ASSERT_EQ_U32((uint32_t)((esp_timer_get_time() - t_before) / 1000LL), 0U,
-                  "backoff skips trailing 50ms vTaskDelay");
+                  "backoff skips trailing 10ms vTaskDelay");
 
     /* 3. Cycle 8 probes both slaves again; still failing -> exponential backoff increases to 4 */
     t_before = esp_timer_get_time();
     modbus_poll_all(&tel);
     ASSERT_EQ_U32(shim_uart_tx_count(), 12U, "due probe sends 1 TX per slave");
-    ASSERT_EQ_U32((uint32_t)((esp_timer_get_time() - t_before) / 1000LL), 100U,
-                  "probe runs normal 50ms delay per slave");
+    ASSERT_EQ_U32((uint32_t)((esp_timer_get_time() - t_before) / 1000LL), 20U,
+                  "probe runs normal 10ms delay per slave");
 
     t_before = esp_timer_get_time();
     for (int i = 0; i < 4; i++) {
@@ -709,8 +712,8 @@ static void test_modbus_offline_backoff_and_recovery(void)
     t_before = esp_timer_get_time();
     modbus_poll_all(&tel);
     ASSERT_EQ_U32(shim_uart_tx_count(), 15U, "only recovered slave 0x01 polled");
-    ASSERT_EQ_U32((uint32_t)((esp_timer_get_time() - t_before) / 1000LL), 50U,
-                  "only 1 * 50ms delay for online slave");
+    ASSERT_EQ_U32((uint32_t)((esp_timer_get_time() - t_before) / 1000LL), 10U,
+                  "only 1 * 10ms delay for online slave");
     ASSERT_EQ_U32(tel.quality_mask, 0x01U, "quality_mask remains 0x01");
 
     /* 6. Re-initializing modbus_rtu resets online & backoff states cleanly */
@@ -743,6 +746,8 @@ static void test_net_config_atomic_blob_and_isolation(void)
     strcpy(cfg.wifi_pass, "S3cretP@ssw0rd!");
     strcpy(cfg.mqtt.uri, "mqtts://broker.example.com:8883");
     strcpy(cfg.mqtt.client_id, "gw-node-01");
+    cfg.mqtt.username[0] = '\0';
+    cfg.mqtt.password[0] = '\0';
 
     ASSERT_EQ_ERR(edge_net_config_save(&cfg), ESP_OK, "save gw_net blob");
     ASSERT_EQ_U32(shim_nvs_commit_count(), commits_before + 1U, "gw_net save committed once");
@@ -755,6 +760,8 @@ static void test_net_config_atomic_blob_and_isolation(void)
     strcpy(cfg.wifi_pass, "S3cretP@ssw0rd!");
     strcpy(cfg.mqtt.uri, "mqtts://broker.example.com:8883");
     strcpy(cfg.mqtt.client_id, "gw-node-01");
+    cfg.mqtt.username[0] = '\0';
+    cfg.mqtt.password[0] = '\0';
     ASSERT_EQ_ERR(edge_net_config_save(&cfg), ESP_OK, "save identical gw_net");
     ASSERT_EQ_U32(shim_nvs_commit_count(), commits_before + 1U, "identical gw_net skips nvs_commit");
 
@@ -791,7 +798,7 @@ static void test_net_config_atomic_blob_and_isolation(void)
     ASSERT_EQ_U32(loaded.magic, 0U, "bad magic zeroes out_cfg");
 
     bad = after_factory;
-    bad.version = 2U;
+    bad.version = GW_NET_CFG_VERSION + 1U;
     ASSERT_EQ_ERR(nvs_set_blob(h, "net_cfg", &bad, sizeof(bad)), ESP_OK, "inject bad version");
     ASSERT_EQ_ERR(edge_net_config_load(&loaded), ESP_ERR_NOT_FOUND, "bad version rejected");
 
@@ -1105,6 +1112,489 @@ static void test_prov_txn_state_machine_and_mutex(void)
                 "low MTU prov status is valid <=20B JSON");
 }
 
+static void test_v15_storage_corrupt_slot_head_mid_and_seq_wrap(void)
+{
+    /* 1. v3 batch with embedded CRC-corrupt slot: peek_batch + ack_n preserves pending_cnt */
+    shim_reset_all();
+    ASSERT_EQ_U32(edge_storage_init(), ESP_OK, "v15_1 init");
+    ASSERT_TRUE(edge_cache_is_v3_active(), "v15_1 v3 active");
+    uint32_t corrupt_before = edge_cache_corrupt_count();
+    uint32_t drained_before = edge_cache_total_drained();
+
+    for (uint32_t i = 1; i <= 5; i++) {
+        edge_telemetry_record_t rec = {
+            .boot_id = 1U, .seq = i, .timestamp_ms = i * 100U,
+            .temperature = 25.0f + (float)i, .humidity = 50.0f,
+            .light_lux = 300.0f, .relay_state = (i & 1U) != 0U, .quality_mask = 0x07U,
+        };
+        ASSERT_EQ_U32(edge_cache_push_record(&rec), ESP_OK, "v15_1 push");
+    }
+    ASSERT_EQ_U32(edge_cache_pending_count(), 5U, "v15_1 pending=5");
+
+    /* Corrupt payload byte inside slot #2 (offset 2*32 + 20) while keeping magic VALID */
+    uint8_t *cmem = shim_get_cache_mem();
+    cmem[2U * CACHE_V3_ENTRY_SIZE + 20U] ^= 0x55U;
+
+    edge_telemetry_record_t batch[8];
+    size_t got = 0;
+    ASSERT_EQ_U32(edge_cache_peek_batch(batch, 8U, &got), ESP_OK, "v15_1 peek_batch");
+    ASSERT_EQ_U32((uint32_t)got, 4U, "v15_1 got 4 valid recs skipping corrupt slot #2");
+    ASSERT_EQ_U32(edge_cache_corrupt_count(), corrupt_before + 1U, "v15_1 corrupt_cnt+1");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 4U, "v15_1 pending=4 after corrupt skip");
+    ASSERT_EQ_U32(batch[0].seq, 1U, "v15_1 rec0 seq=1");
+    ASSERT_EQ_U32(batch[1].seq, 2U, "v15_1 rec1 seq=2");
+    ASSERT_EQ_U32(batch[2].seq, 4U, "v15_1 rec2 seq=4");
+    ASSERT_EQ_U32(batch[3].seq, 5U, "v15_1 rec3 seq=5");
+
+    /* Verify slot #2 was invalidated with CACHE_V3_MAGIC_SENT (0x5A5AA5B0) */
+    uint32_t slot2_magic = 0;
+    memcpy(&slot2_magic, cmem + 2U * CACHE_V3_ENTRY_SIZE, sizeof(slot2_magic));
+    ASSERT_EQ_U32(slot2_magic, CACHE_V3_MAGIC_SENT, "v15_1 corrupt v3 slot invalidated with v3 SENT magic");
+
+    ASSERT_EQ_U32(edge_cache_ack_n(got), ESP_OK, "v15_1 ack_n 4");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 0U, "v15_1 pending=0 (no double decrement)");
+    ASSERT_EQ_U32(edge_cache_total_drained(), drained_before + 4U, "v15_1 drained+4");
+    ASSERT_EQ_U32(shim_nor_illegal_write_count(), 0U, "v15_1 zero illegal NOR writes");
+
+    /* 2. Corrupt VALID slot 0 and SENT slot 0 must NOT drop remaining valid records in same sector */
+    shim_reset_all();
+    ASSERT_EQ_U32(edge_storage_init(), ESP_OK, "v15_2 init");
+    /* Fill 2 full v3 sectors + 3 records in sector 2 (128 + 128 + 3 = 259 records) */
+    for (uint32_t i = 1; i <= 259U; i++) {
+        edge_telemetry_record_t rec = {
+            .boot_id = 1U, .seq = i, .timestamp_ms = i * 10U,
+            .temperature = 20.0f, .humidity = 40.0f, .light_lux = 100.0f,
+            .relay_state = false, .quality_mask = 0x07U,
+        };
+        ASSERT_EQ_U32(edge_cache_push_record(&rec), ESP_OK, "v15_2 push");
+    }
+    /* Corrupt slot 0 payload in sector 0 (VALID head) and mark slot 0 of sector 1 as SENT with corrupt body */
+    cmem = shim_get_cache_mem();
+    cmem[20U] ^= 0xFFU; /* sector 0 slot 0 VALID with bad CRC */
+    /* Reboot and verify sector 0 slots 1..127 are preserved and read_off starts at slot 1 (seq=2) */
+    ASSERT_EQ_U32(edge_storage_init(), ESP_OK, "v15_2 reboot with corrupt VALID slot 0");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 258U, "v15_2 pending=258 (only slot 0 corrupt)");
+    ASSERT_EQ_U32(edge_cache_peek_batch(batch, 2U, &got), ESP_OK, "v15_2 peek after reboot");
+    ASSERT_EQ_U32((uint32_t)got, 2U, "v15_2 peeked 2");
+    ASSERT_EQ_U32(batch[0].seq, 2U, "v15_2 first valid is seq=2 (slot 1)");
+
+    /* Now test SENT slot 0 with bad CRC: invalidate sector 0 slot 0 to SENT (body still corrupt), reboot */
+    uint32_t v3_sent = CACHE_V3_MAGIC_SENT;
+    memcpy(cmem, &v3_sent, sizeof(v3_sent));
+    ASSERT_EQ_U32(edge_storage_init(), ESP_OK, "v15_2 reboot with corrupt SENT slot 0");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 258U, "v15_2 pending still 258 with SENT bad-CRC slot 0");
+    ASSERT_EQ_U32(edge_cache_peek_batch(batch, 1U, &got), ESP_OK, "v15_2 peek after SENT slot 0");
+    ASSERT_EQ_U32(batch[0].seq, 2U, "v15_2 first valid still seq=2");
+
+    /* 3. Intermediate sector with half-written dirty slot jump: exact pending_count via tail-slot probe */
+    shim_reset_all();
+    ASSERT_EQ_U32(edge_storage_init(), ESP_OK, "v15_3 init");
+    /* Push 10 records into sector 0 */
+    for (uint32_t i = 1; i <= 10U; i++) {
+        edge_telemetry_record_t rec = {
+            .boot_id = 1U, .seq = i, .timestamp_ms = i * 10U,
+            .temperature = 21.0f, .humidity = 45.0f, .light_lux = 200.0f,
+            .relay_state = false, .quality_mask = 0x07U,
+        };
+        ASSERT_EQ_U32(edge_cache_push_record(&rec), ESP_OK, "v15_3 push sec0");
+    }
+    /* Simulate power-loss half-written uncommitted slot at slot 10 of sector 0 (magic=0xFFFFFFFF, body dirty) */
+    cmem = shim_get_cache_mem();
+    cmem[10U * CACHE_V3_ENTRY_SIZE + 16U] = 0xAAU;
+    /* Reboot: write_off skips dirty slot 10 and aligns to sector 1 */
+    ASSERT_EQ_U32(edge_storage_init(), ESP_OK, "v15_3 reboot after half-write");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 10U, "v15_3 pending=10 after half-write");
+    /* Push 5 records into sector 1, making sector 0 an intermediate VALID-head sector with only 10 slots! */
+    for (uint32_t i = 11U; i <= 15U; i++) {
+        edge_telemetry_record_t rec = {
+            .boot_id = 1U, .seq = i, .timestamp_ms = i * 10U,
+            .temperature = 21.0f, .humidity = 45.0f, .light_lux = 200.0f,
+            .relay_state = false, .quality_mask = 0x07U,
+        };
+        ASSERT_EQ_U32(edge_cache_push_record(&rec), ESP_OK, "v15_3 push sec1");
+    }
+    /* Reboot again: tail-slot probe on intermediate sector 0 detects empty last slot and fine-scans -> exact 15 */
+    ASSERT_EQ_U32(edge_storage_init(), ESP_OK, "v15_3 reboot with half-filled intermediate sec0");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 15U, "v15_3 exact pending=15 (not 128+5=133)");
+
+    /* 4. 32-bit seq_id wrap-around across 0xFFFFFFFE -> 1 for both cache and syslog */
+    ASSERT_TRUE(!edge_seq_is_newer(0U, 1U) && !edge_seq_is_newer(1U, 0U), "v15_4 seq=0 guard");
+    ASSERT_TRUE(!edge_seq_is_newer(0xFFFFFFFFU, 1U) && !edge_seq_is_newer(1U, 0xFFFFFFFFU), "v15_4 seq=0xFFFFFFFF guard");
+    ASSERT_TRUE(edge_seq_is_newer(1U, 0xFFFFFFFEU), "v15_4 1 newer than 0xFFFFFFFE");
+    ASSERT_TRUE(!edge_seq_is_newer(0xFFFFFFFEU, 1U), "v15_4 0xFFFFFFFE older than 1");
+    ASSERT_EQ_U32(edge_seq_diff(2U, 0xFFFFFFFDU), 3U, "v15_4 diff(2, 0xFFFFFFFD)==3");
+
+    shim_reset_all();
+    /* Hand-craft 2 v3 sectors in cache flash crossing 0xFFFFFFFE -> 1:
+     * sector 0: 128 full slots seq 0xFFFFFF7F .. 0xFFFFFFFE
+     * sector 1: 2 slots seq 1, 2 */
+    cmem = shim_get_cache_mem();
+    const uint32_t sec0_start_seq = 0xFFFFFFFEU - 127U; /* 0xFFFFFF7F */
+    for (uint32_t i = 0; i < 130U; i++) {
+        uint32_t seq_id = (i < 128U) ? (sec0_start_seq + i) : (i - 127U);
+        edge_telemetry_record_t rec = {
+            .boot_id = 1U, .seq = 100U + i, .timestamp_ms = (i + 1U) * 1000U,
+            .temperature = 25.0f, .humidity = 50.0f, .light_lux = 100.0f,
+            .relay_state = false, .quality_mask = 0x07U,
+        };
+        cache_entry_v3_t e;
+        edge_cache_encode_v3_entry(&rec, seq_id, &e);
+        e.magic = CACHE_V3_MAGIC_VALID;
+        uint32_t sec  = i / 128U;
+        uint32_t slot = i % 128U;
+        memcpy(cmem + sec * FLASH_SECTOR_SIZE + slot * CACHE_V3_ENTRY_SIZE, &e, sizeof(e));
+    }
+    /* Hand-craft 4 syslog v2 entries crossing 0xFFFFFFFE -> 1 */
+    const uint32_t wrap_seqs[4] = { 0xFFFFFFFDU, 0xFFFFFFFEU, 1U, 2U };
+    uint8_t *lmem = shim_get_syslog_mem();
+    for (uint32_t i = 0; i < 4U; i++) {
+        syslog_entry_t le;
+        memset(&le, 0xFF, sizeof(le));
+        le.magic        = SYSLOG_MAGIC_V2;
+        le.level        = (uint8_t)GW_LOG_INFO;
+        le.boot_id_lo   = 1U;
+        le.seq_id       = wrap_seqs[i];
+        le.timestamp_ms = (i + 1U) * 1000U;
+        snprintf(le.msg, sizeof(le.msg), "wrap_%lu", (unsigned long)i);
+        memcpy(lmem + i * SYSLOG_ENTRY_SIZE, &le, sizeof(le));
+    }
+
+    ASSERT_EQ_U32(edge_storage_init(), ESP_OK, "v15_4 init across wrap");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 130U, "v15_4 cache pending=130 across wrap");
+    ASSERT_EQ_U32(edge_cache_peek_batch(batch, 4U, &got), ESP_OK, "v15_4 cache peek wrap");
+    ASSERT_EQ_U32((uint32_t)got, 4U, "v15_4 cache got=4");
+    ASSERT_EQ_U32(batch[0].seq, 100U, "v15_4 oldest is 0xFFFFFF7F (sample 100)");
+    ASSERT_EQ_U32(batch[1].seq, 101U, "v15_4 second is 0xFFFFFF80 (sample 101)");
+
+    /* Push one more cache record and verify it appends at sector 1 slot 2 with seq=3 */
+    edge_telemetry_record_t extra = {
+        .boot_id = 1U, .seq = 230U, .timestamp_ms = 5000U,
+        .temperature = 25.0f, .humidity = 50.0f, .light_lux = 100.0f,
+        .relay_state = false, .quality_mask = 0x07U,
+    };
+    ASSERT_EQ_U32(edge_cache_push_record(&extra), ESP_OK, "v15_4 push after wrap");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 131U, "v15_4 pending=131");
+    uint32_t pushed_seq = 0;
+    memcpy(&pushed_seq, cmem + FLASH_SECTOR_SIZE + 2U * CACHE_V3_ENTRY_SIZE + 4U, sizeof(pushed_seq));
+    ASSERT_EQ_U32(pushed_seq, 3U, "v15_4 pushed record got seq_id=3");
+
+    /* Syslog reverse read across 2 -> 1 -> 0xFFFFFFFE -> 0xFFFFFFFD */
+    ASSERT_EQ_U32(edge_syslog_count(), 4U, "v15_4 syslog cnt=4");
+    edge_syslog_record_t lrecs[4];
+    size_t lgot = edge_syslog_read_reverse(0U, lrecs, 4U);
+    ASSERT_EQ_U32((uint32_t)lgot, 4U, "v15_4 syslog reverse read all 4 across wrap");
+    ASSERT_TRUE(strcmp(lrecs[0].msg, "wrap_3") == 0, "v15_4 syslog newest is wrap_3");
+    ASSERT_TRUE(strcmp(lrecs[1].msg, "wrap_2") == 0, "v15_4 syslog #2 is wrap_2");
+    ASSERT_TRUE(strcmp(lrecs[2].msg, "wrap_1") == 0, "v15_4 syslog #3 is wrap_1");
+    ASSERT_TRUE(strcmp(lrecs[3].msg, "wrap_0") == 0, "v15_4 syslog oldest is wrap_0");
+}
+
+static void host_hmac_sha256_hex(const char *key, const char *msg, char out_hex[65])
+{
+    uint8_t mac[32];
+    const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    (void)mbedtls_md_hmac(info, (const unsigned char *)key, strlen(key),
+                          (const unsigned char *)msg, strlen(msg), mac);
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < 32U; i++) {
+        out_hex[i * 2U]      = hex[mac[i] >> 4];
+        out_hex[i * 2U + 1U] = hex[mac[i] & 0x0FU];
+    }
+    out_hex[64] = '\0';
+}
+
+static void test_v15_cmd_auth_real_c_hmac_dup_keys_and_boot_id(void)
+{
+    const char *key = "test-only-hmac-key-not-for-prod!";
+    shim_reset_all();
+    ASSERT_EQ_U32(edge_storage_init(), ESP_OK, "auth init storage");
+    uint32_t boot1 = edge_storage_get_boot_id();
+    ASSERT_TRUE(boot1 >= 1U, "auth boot1 >= 1");
+
+    /* Provision key via nvs_set_str into gw_sec/cmd_hmac_key */
+    nvs_handle_t h = 0;
+    ASSERT_EQ_U32(nvs_open("gw_sec", NVS_READWRITE, &h), ESP_OK, "auth open gw_sec");
+    ASSERT_EQ_U32(nvs_set_str(h, "cmd_hmac_key", key), ESP_OK, "auth set_str key");
+    ASSERT_EQ_U32(nvs_commit(h), ESP_OK, "auth commit key");
+    nvs_close(h);
+
+    ASSERT_EQ_U32(cmd_auth_init(), ESP_OK, "cmd_auth_init ok");
+    ASSERT_TRUE(cmd_auth_has_key(), "cmd_auth_has_key true");
+
+    const char *err = NULL;
+
+    /* 1. Baseline valid signed command (time_synced=true) & uppercase hex */
+    const char *canon1 = "{\"cmd\":\"get_status\",\"nonce\":\"n1\",\"ts\":1732950000}";
+    char sig1[65];
+    host_hmac_sha256_hex(key, canon1, sig1);
+    char json1[256];
+    snprintf(json1, sizeof(json1),
+             "{\"cmd\":\"get_status\",\"ts\":1732950000,\"nonce\":\"n1\",\"sig\":\"%s\"}", sig1);
+    cJSON *j1 = cJSON_Parse(json1);
+    ASSERT_TRUE(cmd_auth_verify(j1, true, 1732950010, &err), "auth baseline valid");
+    /* Replay same nonce -> auth_replay */
+    ASSERT_TRUE(!cmd_auth_verify(j1, true, 1732950011, &err) && strcmp(err, "auth_replay") == 0,
+                "auth replay rejected");
+    cJSON_Delete(j1);
+
+    /* Uppercase hex accepted */
+    const char *canon_up = "{\"cmd\":\"get_status\",\"nonce\":\"n_up\",\"ts\":1732950000}";
+    char sig_up[65];
+    host_hmac_sha256_hex(key, canon_up, sig_up);
+    for (size_t i = 0; i < 64U; i++) {
+        if (sig_up[i] >= 'a' && sig_up[i] <= 'f') sig_up[i] = (char)(sig_up[i] - 'a' + 'A');
+    }
+    snprintf(json1, sizeof(json1),
+             "{\"cmd\":\"get_status\",\"ts\":1732950000,\"nonce\":\"n_up\",\"sig\":\"%s\"}", sig_up);
+    cJSON *jup = cJSON_Parse(json1);
+    ASSERT_TRUE(cmd_auth_verify(jup, true, 1732950000, &err), "auth uppercase hex accepted");
+    cJSON_Delete(jup);
+
+    /* Tampered payload must NOT pollute nonce cache */
+    const char *canon_tamper = "{\"cmd\":\"set_relay\",\"nonce\":\"n_t\",\"state\":1,\"ts\":1732950000}";
+    char sig_t[65];
+    host_hmac_sha256_hex(key, canon_tamper, sig_t);
+    snprintf(json1, sizeof(json1),
+             "{\"cmd\":\"set_relay\",\"state\":0,\"ts\":1732950000,\"nonce\":\"n_t\",\"sig\":\"%s\"}", sig_t);
+    cJSON *jt_bad = cJSON_Parse(json1);
+    ASSERT_TRUE(!cmd_auth_verify(jt_bad, true, 1732950000, &err) && strcmp(err, "auth_invalid_sig") == 0,
+                "auth tampered rejected");
+    cJSON_Delete(jt_bad);
+    snprintf(json1, sizeof(json1),
+             "{\"cmd\":\"set_relay\",\"state\":1,\"ts\":1732950000,\"nonce\":\"n_t\",\"sig\":\"%s\"}", sig_t);
+    cJSON *jt_ok = cJSON_Parse(json1);
+    ASSERT_TRUE(cmd_auth_verify(jt_ok, true, 1732950000, &err), "auth real cmd after tamper accepted");
+    cJSON_Delete(jt_ok);
+
+    /* 2. Duplicate keys rejected at entry (even unsigned dev-bypass or double sig) */
+    cJSON *jdup_unsigned = cJSON_Parse("{\"cmd\":\"get_status\",\"cmd\":\"reboot\"}");
+    ASSERT_TRUE(!cmd_auth_verify(jdup_unsigned, true, 1732950000, &err) &&
+                strcmp(err, "invalid_json") == 0, "dup cmd key rejected before DEV_BYPASS");
+    cJSON_Delete(jdup_unsigned);
+
+    snprintf(json1, sizeof(json1),
+             "{\"cmd\":\"get_status\",\"ts\":1732950000,\"nonce\":\"n_dup\",\"sig\":\"%s\",\"sig\":\"%s\"}",
+             sig1, sig1);
+    cJSON *jdup_sig = cJSON_Parse(json1);
+    ASSERT_TRUE(!cmd_auth_verify(jdup_sig, true, 1732950000, &err) &&
+                strcmp(err, "invalid_json") == 0, "dup sig key rejected as invalid_json");
+    cJSON_Delete(jdup_sig);
+
+    /* 3. SNTP unsynced requires matching boot_id and blocks cross-reboot replay */
+    const char *canon_unsync_noboot = "{\"cmd\":\"get_status\",\"nonce\":\"u0\",\"ts\":50}";
+    char sig_u0[65];
+    host_hmac_sha256_hex(key, canon_unsync_noboot, sig_u0);
+    snprintf(json1, sizeof(json1),
+             "{\"cmd\":\"get_status\",\"ts\":50,\"nonce\":\"u0\",\"sig\":\"%s\"}", sig_u0);
+    cJSON *ju0 = cJSON_Parse(json1);
+    ASSERT_TRUE(!cmd_auth_verify(ju0, false, 55, &err) && strcmp(err, "auth_boot_mismatch") == 0,
+                "unsynced without boot rejected");
+    cJSON_Delete(ju0);
+
+    char canon_u1[128];
+    snprintf(canon_u1, sizeof(canon_u1),
+             "{\"boot\":%lu,\"cmd\":\"get_status\",\"nonce\":\"u1\",\"ts\":50}",
+             (unsigned long)boot1);
+    char sig_u1[65];
+    host_hmac_sha256_hex(key, canon_u1, sig_u1);
+    snprintf(json1, sizeof(json1),
+             "{\"boot\":%lu,\"cmd\":\"get_status\",\"ts\":50,\"nonce\":\"u1\",\"sig\":\"%s\"}",
+             (unsigned long)boot1, sig_u1);
+    cJSON *ju1 = cJSON_Parse(json1);
+    ASSERT_TRUE(cmd_auth_verify(ju1, false, 55, &err), "unsynced with current boot_id accepted");
+
+    /* Simulate reboot: boot_id increments -> same signed packet is permanently rejected */
+    ASSERT_EQ_U32(edge_storage_init(), ESP_OK, "auth simulated reboot");
+    ASSERT_EQ_U32(cmd_auth_init(), ESP_OK, "cmd_auth_init after reboot");
+    ASSERT_TRUE(edge_storage_get_boot_id() == boot1 + 1U, "boot_id incremented on reboot");
+    ASSERT_TRUE(!cmd_auth_verify(ju1, false, 55, &err) && strcmp(err, "auth_boot_mismatch") == 0,
+                "cross-reboot replay blocked by boot_id");
+    cJSON_Delete(ju1);
+}
+
+static void test_v15_gw_net_v2_v1_compat_and_mqtt_cred_merge(void)
+{
+    /* 1. Legacy v1 (308B) blob lossless load into v2 without writing NVS */
+    typedef struct {
+        uint32_t magic;
+        uint16_t version;
+        uint16_t reserved;
+        char     wifi_ssid[33];
+        char     wifi_pass[65];
+        struct {
+            char uri[128];
+            char client_id[64];
+        } mqtt;
+        uint8_t  has_wifi;
+        uint8_t  has_mqtt;
+        uint8_t  pad[4];
+        uint32_t crc32;
+    } test_net_v1_t;
+    _Static_assert(sizeof(test_net_v1_t) == 308U, "test_net_v1_t must be 308B");
+
+    shim_reset_all();
+    ASSERT_EQ_U32(edge_storage_init(), ESP_OK, "v15_net init");
+
+    test_net_v1_t v1;
+    memset(&v1, 0, sizeof(v1));
+    v1.magic    = GW_NET_CFG_MAGIC;
+    v1.version  = GW_NET_CFG_VERSION_V1;
+    v1.has_wifi = 1U;
+    v1.has_mqtt = 1U;
+    strcpy(v1.wifi_ssid, "LegacyAP");
+    strcpy(v1.wifi_pass, "legacy_secret_123");
+    strcpy(v1.mqtt.uri, "mqtt://old.broker:1883");
+    strcpy(v1.mqtt.client_id, "gw_v1");
+    v1.crc32 = esp_rom_crc32_le(0, (const uint8_t *)&v1, offsetof(test_net_v1_t, crc32));
+
+    nvs_handle_t h = 0;
+    ASSERT_EQ_U32(nvs_open("gw_net", NVS_READWRITE, &h), ESP_OK, "v15_net open");
+    ASSERT_EQ_U32(nvs_set_blob(h, "net_cfg", &v1, sizeof(v1)), ESP_OK, "v15_net write v1");
+    ASSERT_EQ_U32(nvs_commit(h), ESP_OK, "v15_net commit v1");
+    nvs_close(h);
+
+    uint32_t commits_before = shim_nvs_commit_count();
+    gateway_net_config_t loaded;
+    ASSERT_EQ_U32(edge_net_config_load(&loaded), ESP_OK, "v15_net load v1->v2");
+    ASSERT_EQ_U32(shim_nvs_commit_count(), commits_before, "v15_net load v1 does not wear NVS");
+    ASSERT_EQ_U32(loaded.version, GW_NET_CFG_VERSION, "v15_net upgraded to v2");
+    ASSERT_TRUE(strcmp(loaded.wifi_ssid, "LegacyAP") == 0, "v15_net v1 ssid preserved");
+    ASSERT_TRUE(strcmp(loaded.mqtt.uri, "mqtt://old.broker:1883") == 0, "v15_net v1 uri preserved");
+    ASSERT_TRUE(loaded.mqtt.username[0] == '\0' && loaded.mqtt.password[0] == '\0',
+                "v15_net v1 empty mqtt creds");
+
+    /* 2. Save v2 with MQTT username/password + wear protection (no-op second save) */
+    strcpy(loaded.mqtt.username, "factory_user");
+    strcpy(loaded.mqtt.password, "s3cr3t_mqtt_pw!");
+    ASSERT_EQ_U32(edge_net_config_save(&loaded), ESP_OK, "v15_net save v2");
+    uint32_t commits_after_save = shim_nvs_commit_count();
+    ASSERT_EQ_U32(commits_after_save, commits_before + 1U, "v15_net save v2 commits once");
+    ASSERT_EQ_U32(edge_net_config_save(&loaded), ESP_OK, "v15_net identical save");
+    ASSERT_EQ_U32(shim_nvs_commit_count(), commits_after_save, "v15_net identical save skips commit");
+
+    gateway_net_config_t loaded2;
+    ASSERT_EQ_U32(edge_net_config_load(&loaded2), ESP_OK, "v15_net reload v2");
+    ASSERT_TRUE(strcmp(loaded2.mqtt.username, "factory_user") == 0 &&
+                strcmp(loaded2.mqtt.password, "s3cr3t_mqtt_pw!") == 0,
+                "v15_net mqtt creds roundtrip");
+
+    /* 3. ble_prov_core: <=512B ATT limit, username/password parse & control-char rejection */
+    ASSERT_EQ_U32(BLE_PROV_MAX_JSON_LEN, 512U, "v15_net BLE ATT 512B cap locked");
+    const char *j_cred = "{\"mqtt\":{\"uri\":\"mqtts://priv.local:8883\",\"username\":\"u1\",\"password\":\"p1\"}}";
+    ble_prov_req_t req;
+    ASSERT_EQ_U32(ble_prov_parse_json(j_cred, strlen(j_cred), true, &req),
+                  BLE_PROV_PARSE_OK, "v15_net parse mqtt creds");
+    ASSERT_TRUE(req.has_mqtt_username && req.has_mqtt_password &&
+                strcmp(req.mqtt_username, "u1") == 0 && strcmp(req.mqtt_password, "p1") == 0,
+                "v15_net parsed creds match");
+
+    const char *j_ctrl = "{\"mqtt\":{\"uri\":\"mqtt://a.b\",\"username\":\"bad\\nuser\"}}";
+    ASSERT_EQ_U32(ble_prov_parse_json(j_ctrl, strlen(j_ctrl), false, &req),
+                  BLE_PROV_PARSE_INVALID_FIELD, "v15_net control char in username rejected");
+
+    /* 4. prov_txn merge_target_config: inherit same URI, clear on URI change, explicit clear */
+    prov_txn_t txn;
+    prov_txn_init(&txn);
+    prov_net_snapshot_t old_snap;
+    memset(&old_snap, 0, sizeof(old_snap));
+    old_snap.has_wifi = true;
+    old_snap.has_mqtt = true;
+    strcpy(old_snap.ssid, "PlantWiFi");
+    strcpy(old_snap.pass, "plantpass123");
+    strcpy(old_snap.mqtt_uri, "mqtts://broker-a.local:8883");
+    strcpy(old_snap.mqtt_username, "user_a");
+    strcpy(old_snap.mqtt_password, "pass_a");
+
+    prov_precond_t pre = { .window_type = PROV_WINDOW_PHYSICAL };
+
+    /* 4a. Same URI without username/password -> inherits old creds */
+    const char *j_same_uri = "{\"mqtt\":{\"uri\":\"mqtts://broker-a.local:8883\",\"client_id\":\"cid2\"}}";
+    ASSERT_EQ_U32(ble_prov_parse_json(j_same_uri, strlen(j_same_uri), true, &req), BLE_PROV_PARSE_OK, "parse 4a");
+    ASSERT_EQ_U32(prov_txn_begin(&txn, &req, &pre, &old_snap, 1000U), PROV_ERR_NONE, "begin 4a");
+    ASSERT_TRUE(strcmp(txn.target_cfg.mqtt_username, "user_a") == 0 &&
+                strcmp(txn.target_cfg.mqtt_password, "pass_a") == 0,
+                "same URI inherits old mqtt creds");
+
+    /* 4b. Different URI without username/password -> clears old creds to prevent cross-broker leak */
+    prov_txn_init(&txn);
+    const char *j_new_uri = "{\"mqtt\":{\"uri\":\"mqtts://broker-b.local:8883\"}}";
+    ASSERT_EQ_U32(ble_prov_parse_json(j_new_uri, strlen(j_new_uri), true, &req), BLE_PROV_PARSE_OK, "parse 4b");
+    ASSERT_EQ_U32(prov_txn_begin(&txn, &req, &pre, &old_snap, 2000U), PROV_ERR_NONE, "begin 4b");
+    ASSERT_TRUE(txn.target_cfg.mqtt_username[0] == '\0' && txn.target_cfg.mqtt_password[0] == '\0',
+                "changed URI clears old mqtt creds");
+    /* Verify old_cfg still intact for rollback */
+    ASSERT_TRUE(strcmp(txn.old_cfg.mqtt_username, "user_a") == 0 &&
+                strcmp(txn.old_cfg.mqtt_password, "pass_a") == 0,
+                "old_cfg preserved for rollback");
+
+    /* 4c. Same URI with explicit empty string -> clears creds */
+    prov_txn_init(&txn);
+    const char *j_clear = "{\"mqtt\":{\"uri\":\"mqtts://broker-a.local:8883\",\"username\":\"\",\"password\":\"\"}}";
+    ASSERT_EQ_U32(ble_prov_parse_json(j_clear, strlen(j_clear), true, &req), BLE_PROV_PARSE_OK, "parse 4c");
+    ASSERT_EQ_U32(prov_txn_begin(&txn, &req, &pre, &old_snap, 3000U), PROV_ERR_NONE, "begin 4c");
+    ASSERT_TRUE(txn.target_cfg.mqtt_username[0] == '\0' && txn.target_cfg.mqtt_password[0] == '\0',
+                "explicit empty string clears mqtt creds");
+}
+
+static void test_v15_modbus_write_exception_and_backoff_relay_sync(void)
+{
+    shim_reset_all();
+    ASSERT_EQ_U32(modbus_rtu_init(UART_NUM_1, 17, 18, 9600), ESP_OK, "v15_mb init");
+
+    /* 1. 0x06 exception response (5 bytes: addr, 0x86, code, crc_lo, crc_hi) fails fast */
+    uint8_t exc[5] = { MODBUS_RELAY_SLAVE_ADDR, 0x86U, 0x02U, 0, 0 };
+    uint16_t crc = modbus_crc16(exc, 3U);
+    exc[3] = (uint8_t)(crc & 0xFFU);
+    exc[4] = (uint8_t)(crc >> 8);
+    shim_uart_reset();
+    shim_uart_set_rx(exc, sizeof(exc));
+    ASSERT_EQ_ERR(modbus_write_single_register(MODBUS_RELAY_SLAVE_ADDR, MODBUS_RELAY_REG_ADDR, 1U),
+                  ESP_ERR_INVALID_RESPONSE, "v15_mb 0x06 exception frame returns INVALID_RESPONSE");
+    ASSERT_TRUE(!modbus_get_relay_state(), "v15_mb failed direct set_relay does not mutate desired state");
+
+    /* 2. Startup desired relay state preserved across failure & synced respecting offline backoff */
+    shim_uart_reset(); /* no RX -> timeout */
+    modbus_set_desired_relay_state(true);
+    ASSERT_TRUE(modbus_get_relay_state(), "v15_mb desired relay=true preserved for NVS");
+    ASSERT_TRUE(!modbus_is_relay_synced(), "v15_mb relay not yet synced");
+
+    /* Drive 5 poll failures so slave 0x01 enters offline backoff (skip_remaining=2) */
+    gateway_telemetry_t tel;
+    for (int i = 0; i < 5; i++) {
+        shim_uart_set_rx(NULL, 0);
+        modbus_poll_all(&tel);
+    }
+    ASSERT_TRUE(!modbus_is_relay_synced(), "v15_mb still unsynced while slave offline");
+
+    /* Next 2 cycles: slave 0x01 must be skipped by backoff (only slave 0x02 polled = 1 TX per cycle) */
+    uint32_t tx_before_skip = shim_uart_tx_count();
+    shim_uart_set_rx(NULL, 0);
+    modbus_poll_all(&tel);
+    uint32_t tx_after_skip1 = shim_uart_tx_count();
+    ASSERT_EQ_U32(tx_after_skip1 - tx_before_skip, 0U, "v15_mb both offline slaves skipped during backoff");
+
+    /* When slave 0x01 comes back on probe cycle, relay sync echo succeeds */
+    uint8_t echo[8] = {
+        MODBUS_RELAY_SLAVE_ADDR, 0x06U,
+        (uint8_t)(MODBUS_RELAY_REG_ADDR >> 8), (uint8_t)(MODBUS_RELAY_REG_ADDR & 0xFFU),
+        0x00U, 0x01U, 0, 0
+    };
+    uint16_t ecrc = modbus_crc16(echo, 6U);
+    echo[6] = (uint8_t)(ecrc & 0xFFU);
+    echo[7] = (uint8_t)(ecrc >> 8);
+
+    /* Cycle 2 of backoff skip -> still skipped */
+    shim_uart_set_rx(NULL, 0);
+    modbus_poll_all(&tel);
+    ASSERT_TRUE(!modbus_is_relay_synced(), "v15_mb still skipped on skip cycle 2");
+
+    /* Probe cycle: provide valid 0x06 echo -> relay becomes synced! */
+    shim_uart_set_rx(echo, sizeof(echo));
+    modbus_poll_all(&tel);
+    ASSERT_TRUE(modbus_is_relay_synced(), "v15_mb relay synced on probe cycle");
+    ASSERT_TRUE(modbus_get_relay_state(), "v15_mb relay remains true");
+}
+
 int main(void)
 {
     test_cache_basic_and_nor_bitclear();
@@ -1125,11 +1615,15 @@ int main(void)
     test_net_config_atomic_blob_and_isolation();
     test_ble_prov_core_json_wpa_uri_mtu_and_sched();
     test_prov_txn_state_machine_and_mutex();
+    test_v15_storage_corrupt_slot_head_mid_and_seq_wrap();
+    test_v15_cmd_auth_real_c_hmac_dup_keys_and_boot_id();
+    test_v15_gw_net_v2_v1_compat_and_mqtt_cred_merge();
+    test_v15_modbus_write_exception_and_backoff_relay_sync();
 
     if (s_failures != 0) {
         fprintf(stderr, "Host C suite failed with %d failure(s).\n", s_failures);
         return 1;
     }
-    printf("Host C suite: all 18 test groups PASSED.\n");
+    printf("Host C suite: all 22 test groups PASSED.\n");
     return 0;
 }

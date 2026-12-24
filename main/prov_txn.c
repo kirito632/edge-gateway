@@ -96,10 +96,21 @@ static void merge_target_config(prov_net_snapshot_t *dst,
         memcpy(dst->pass, req->pass, sizeof(dst->pass));
     }
     if (req->has_mqtt) {
+        bool uri_changed = (!dst->has_mqtt || strcmp(dst->mqtt_uri, req->mqtt_uri) != 0);
         dst->has_mqtt = true;
         memcpy(dst->mqtt_uri, req->mqtt_uri, sizeof(dst->mqtt_uri));
         if (req->mqtt_client_id[0] != '\0') {
             memcpy(dst->mqtt_client_id, req->mqtt_client_id, sizeof(dst->mqtt_client_id));
+        }
+        if (req->has_mqtt_username) {
+            memcpy(dst->mqtt_username, req->mqtt_username, sizeof(dst->mqtt_username));
+        } else if (uri_changed) {
+            memset(dst->mqtt_username, 0, sizeof(dst->mqtt_username));
+        }
+        if (req->has_mqtt_password) {
+            memcpy(dst->mqtt_password, req->mqtt_password, sizeof(dst->mqtt_password));
+        } else if (uri_changed) {
+            memset(dst->mqtt_password, 0, sizeof(dst->mqtt_password));
         }
     }
 }

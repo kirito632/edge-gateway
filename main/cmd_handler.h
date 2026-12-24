@@ -20,6 +20,13 @@ typedef enum {
     CMD_SRC_BLE  = 1,
 } cmd_source_t;
 
+typedef struct {
+    bool     valid;
+    char     task[16];
+    uint32_t pc;
+    uint32_t cause;
+} cmd_coredump_summary_t;
+
 /**
  * @brief Runtime accessors and decoupled callbacks injected into cmd_handler from app orchestration.
  */
@@ -28,6 +35,7 @@ typedef struct {
     void (*set_poll_interval_ms)(uint32_t ms);
     const char *(*get_reset_reason_str)(void);
     bool (*is_coredump_part_found)(void);
+    bool (*get_coredump_summary)(cmd_coredump_summary_t *out);
     uint32_t (*get_sensor_stack_hwm_bytes)(void);
     uint32_t (*get_mqtt_live_stack_hwm_bytes)(void);
     uint32_t (*get_mqtt_upload_stack_hwm_bytes)(void);

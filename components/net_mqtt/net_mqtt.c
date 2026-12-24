@@ -39,9 +39,11 @@ static _Atomic bool  s_switching         = false;
 static _Atomic uint32_t s_tx_id          = 0U;
 static bool          s_sntp_started      = false;
 static volatile bool s_sntp_logged       = false;
-static char s_broker_uri[128] = {0};
-static char s_client_id[64]   = {0};
-static char s_ip_str[20]      = "0.0.0.0";
+static char s_broker_uri[128]    = {0};
+static char s_client_id[64]      = {0};
+static char s_mqtt_username[65]  = {0};
+static char s_mqtt_password[65]  = {0};
+static char s_ip_str[20]         = "0.0.0.0";
 
 static char              s_cmd_topic[128]     = {0};
 static net_mqtt_cmd_cb_t s_cmd_cb             = NULL;
@@ -286,8 +288,12 @@ static void start_or_reconnect_mqtt(void)
     if (!s_mqtt_client) {
         char uri_snap[sizeof(s_broker_uri)];
         char cid_snap[sizeof(s_client_id)];
+        char user_snap[sizeof(s_mqtt_username)];
+        char pass_snap[sizeof(s_mqtt_password)];
         memcpy(uri_snap, s_broker_uri, sizeof(uri_snap));
         memcpy(cid_snap, s_client_id, sizeof(cid_snap));
+        memcpy(user_snap, s_mqtt_username, sizeof(user_snap));
+        memcpy(pass_snap, s_mqtt_password, sizeof(pass_snap));
         uint32_t cur_tx_id = atomic_load_explicit(&s_tx_id, memory_order_acquire);
 
         bool use_tls = (strncmp(uri_snap, "mqtts://", 8) == 0) ||
@@ -298,11 +304,18 @@ static void start_or_reconnect_mqtt(void)
             .session.keepalive = 30,
             .network.reconnect_timeout_ms = 2000,
         };
+        if (user_snap[0] != '\0') {
+            mqtt_cfg.credentials.username = user_snap;
+        }
+        if (pass_snap[0] != '\0') {
+            mqtt_cfg.credentials.authentication.password = pass_snap;
+        }
         if (use_tls) {
             mqtt_cfg.broker.verification.crt_bundle_attach = esp_crt_bundle_attach;
             ESP_LOGI(TAG, "MQTT TLS enabled: attached ESP x509 certificate bundle");
         }
         s_mqtt_client = esp_mqtt_client_init(&mqtt_cfg);
+        memset(pass_snap, 0, sizeof(pass_snap));
         if (s_mqtt_client) {
             esp_mqtt_client_register_event(s_mqtt_client, ESP_EVENT_ANY_ID,
                                            mqtt_event_handler, (void *)(uintptr_t)cur_tx_id);
@@ -383,8 +396,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
     }
 }
 
-esp_err_t net_mqtt_start(const char *ssid, const char *password,
-                         const char *broker_uri, const char *client_id)
+esp_err_t net_mqtt_start_ex(const char *ssid, const char *password,
+                            const char *broker_uri, const char *client_id,
+                            const char *mqtt_username, const char *mqtt_password)
 {
     if (!ssid || !password || !broker_uri || !client_id) {
         return ESP_ERR_INVALID_ARG;
@@ -426,6 +440,14 @@ esp_err_t net_mqtt_start(const char *ssid, const char *password,
     s_broker_uri[sizeof(s_broker_uri) - 1] = '\0';
     strncpy(s_client_id, client_id, sizeof(s_client_id) - 1);
     s_client_id[sizeof(s_client_id) - 1] = '\0';
+    memset(s_mqtt_username, 0, sizeof(s_mqtt_username));
+    memset(s_mqtt_password, 0, sizeof(s_mqtt_password));
+    if (mqtt_username && mqtt_username[0] != '\0') {
+        strncpy(s_mqtt_username, mqtt_username, sizeof(s_mqtt_username) - 1);
+    }
+    if (mqtt_password && mqtt_password[0] != '\0') {
+        strncpy(s_mqtt_password, mqtt_password, sizeof(s_mqtt_password) - 1);
+    }
 
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -460,10 +482,17 @@ esp_err_t net_mqtt_start(const char *ssid, const char *password,
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg));
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    ESP_LOGI(TAG, "Wi-Fi STA started (SSID=%s, auth=%s, storage=RAM)",
-             ssid, (password[0] == '\0') ? "OPEN" : "WPA2");
+    ESP_LOGI(TAG, "Wi-Fi STA started (SSID=%s, auth=%s, mqtt_auth=%s, storage=RAM)",
+             ssid, (password[0] == '\0') ? "OPEN" : "WPA2",
+             (s_mqtt_username[0] != '\0') ? "YES" : "NO");
     edge_syslog_writef(GW_LOG_INFO, "Wi-Fi start: %s", ssid);
     return ESP_OK;
+}
+
+esp_err_t net_mqtt_start(const char *ssid, const char *password,
+                         const char *broker_uri, const char *client_id)
+{
+    return net_mqtt_start_ex(ssid, password, broker_uri, client_id, "", "");
 }
 
 bool net_mqtt_is_wifi_connected(void)
@@ -670,9 +699,10 @@ bool net_mqtt_is_uplink_gate_open(void)
     return atomic_load_explicit(&s_uplink_gate_open, memory_order_acquire);
 }
 
-esp_err_t net_mqtt_reconfigure(const char *ssid, const char *password,
-                               const char *broker_uri, const char *client_id,
-                               uint32_t tx_id)
+esp_err_t net_mqtt_reconfigure_ex(const char *ssid, const char *password,
+                                  const char *broker_uri, const char *client_id,
+                                  const char *mqtt_username, const char *mqtt_password,
+                                  uint32_t tx_id)
 {
     if (!ssid || !password || !broker_uri || !client_id ||
         ssid[0] == '\0' || broker_uri[0] == '\0') {
@@ -737,6 +767,14 @@ esp_err_t net_mqtt_reconfigure(const char *ssid, const char *password,
     s_broker_uri[sizeof(s_broker_uri) - 1] = '\0';
     strncpy(s_client_id, client_id, sizeof(s_client_id) - 1);
     s_client_id[sizeof(s_client_id) - 1] = '\0';
+    memset(s_mqtt_username, 0, sizeof(s_mqtt_username));
+    memset(s_mqtt_password, 0, sizeof(s_mqtt_password));
+    if (mqtt_username && mqtt_username[0] != '\0') {
+        strncpy(s_mqtt_username, mqtt_username, sizeof(s_mqtt_username) - 1);
+    }
+    if (mqtt_password && mqtt_password[0] != '\0') {
+        strncpy(s_mqtt_password, mqtt_password, sizeof(s_mqtt_password) - 1);
+    }
     strncpy(s_ip_str, "0.0.0.0", sizeof(s_ip_str) - 1);
     s_ip_str[sizeof(s_ip_str) - 1] = '\0';
 
@@ -769,8 +807,9 @@ esp_err_t net_mqtt_reconfigure(const char *ssid, const char *password,
         return cfg_err;
     }
 
-    ESP_LOGI(TAG, "Reconfigured network (tx=%lu, SSID=%s, auth=%s, broker=%s)",
-             (unsigned long)tx_id, ssid, (password[0] == '\0') ? "OPEN" : "WPA2", s_broker_uri);
+    ESP_LOGI(TAG, "Reconfigured network (tx=%lu, SSID=%s, auth=%s, broker=%s, mqtt_auth=%s)",
+             (unsigned long)tx_id, ssid, (password[0] == '\0') ? "OPEN" : "WPA2",
+             s_broker_uri, (s_mqtt_username[0] != '\0') ? "YES" : "NO");
     edge_syslog_writef(GW_LOG_INFO, "Net recfg tx=%lu: %s", (unsigned long)tx_id, ssid);
 
     if (!s_sim_offline) {
@@ -781,6 +820,13 @@ esp_err_t net_mqtt_reconfigure(const char *ssid, const char *password,
         }
     }
     return ESP_OK;
+}
+
+esp_err_t net_mqtt_reconfigure(const char *ssid, const char *password,
+                               const char *broker_uri, const char *client_id,
+                               uint32_t tx_id)
+{
+    return net_mqtt_reconfigure_ex(ssid, password, broker_uri, client_id, "", "", tx_id);
 }
 
 void net_mqtt_get_link_diag(net_mqtt_link_diag_t *out_diag)

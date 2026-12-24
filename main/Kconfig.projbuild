@@ -32,6 +32,20 @@ menu "Edge Gateway Configuration"
         help
             MQTT Client ID (for Bemfa Cloud, set this to your private UID).
 
+    config GATEWAY_MQTT_USERNAME
+        string "MQTT Broker Username (optional)"
+        default ""
+        help
+            Optional MQTT broker username for private/authenticated brokers.
+            Leave empty for anonymous public brokers (default for Wokwi).
+
+    config GATEWAY_MQTT_PASSWORD
+        string "MQTT Broker Password (optional)"
+        default ""
+        help
+            Optional MQTT broker password for private/authenticated brokers.
+            Leave empty for anonymous public brokers (default for Wokwi).
+
     config GATEWAY_MQTT_LIVE_TOPIC
         string "MQTT Live Telemetry Topic"
         default "esp32s3/edge_gateway/telemetry/live"

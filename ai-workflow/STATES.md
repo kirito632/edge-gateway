@@ -8,18 +8,18 @@
 
 | 模块 | 状态所有者 | 守护测试 / 验证方式 | 最近变更 |
 |---|---|---|---|
-| `net_mqtt` (QoS0/QoS1 异步入队、16 槽 PUBACK 环形匹配、上行闸门、`tx_id` 切换握手、SNTP 与 MQTTS) | `components/net_mqtt/net_mqtt.c` | `tests/test_c_host_suite.py` + `idf.py build` + Wokwi/MQTTX 手工验收 | v1.4-m1-netcfg / 2026-12-10 |
-| `cmd_auth` (下行指令 HMAC-SHA256 与防重放鉴权) | `main/cmd_auth.c` | `tests/test_cmd_auth.py` + 双配置 `idf.py build` | v1.3-m2-mqtt-cmd / 2026-12-04 |
-| `app_main` (双通道遥测、认证解耦双入口 `cmd_task`、`"gw_net"` 回退加载、BLE/UI 编排与完整内存诊断) | `main/app_main.c` | `tests/test_dual_channel_payload.py` + `tests/test_cmd_auth.py` + `tests/test_partition_layout.py` + 双配置 `idf.py build` | v1.4-m4-cmd-prov / 2026-12-10 |
-| `gateway_ui` (ILI9341 LVGL 双页展示、PAGE 释放短按/长按 3s 维护回调、Passkey 覆盖层与 10s 息屏) | `components/gateway_ui/gateway_ui.c` | `idf.py build` + Wokwi ILI9341/四键手工验收 | v1.4-m3-ui-longpress / 2026-12-10 |
-| `modbus_rtu` (RS485 半双工互斥、离线从站退避与在线质量掩码) | `components/modbus_rtu/modbus_rtu.c` | `tests/test_modbus_protocol.py` + `tests/test_c_host_suite.py` + `idf.py build` | v1.3-m3-modbus-backoff / 2026-12-05 |
-| `edge_config` (NVS `"gw_cfg"` 业务参数、`"gw_net"` 原子网络 Blob 与 `boot_id` 持久化) | `components/edge_storage/edge_config.c` | `tests/test_c_host_suite.py` + `idf.py build` | v1.4-m1-netcfg / 2026-12-10 |
-| `edge_cache` (NOR Flash 紧凑缓存 v3、独立锁与无锁原子统计) | `components/edge_storage/edge_storage.c` | `tests/test_c_host_suite.py` | v1.3-m1-lock-ui / 2026-12-04 |
-| `edge_syslog` (NOR Flash 异步环形日志 v2、独立锁与原子在途刷盘) | `components/edge_storage/edge_syslog.c` | `tests/test_c_host_suite.py` + `idf.py build` | v1.3-m1-lock-ui / 2026-12-04 |
+| `net_mqtt` (QoS0/QoS1 异步入队、16 槽 PUBACK 环形匹配、上行闸门、`tx_id` 切换握手、SNTP、MQTTS 与可选账密认证) | `components/net_mqtt/net_mqtt.c` | `tests/test_c_host_suite.py` + `idf.py build` + Wokwi/MQTTX 手工验收 | v1.5-m2-mqtt-auth / 2026-12-24 |
+| `cmd_auth` (下行指令 HMAC-SHA256、全树重复键拒绝与未对时 `boot_id` 防重放鉴权) | `main/cmd_auth.c` | `tests/test_c_host_suite.py` + `tests/test_cmd_auth.py` + 四配置 `idf.py build` | v1.5-m2-cmd-auth / 2026-12-24 |
+| `app_main` (双通道遥测含可选 `epoch`、认证解耦双入口 `cmd_task`、`"gw_net"` v2 无条件覆盖加载、Coredump 摘要与 BLE/UI 编排) | `main/app_main.c` | `tests/test_dual_channel_payload.py` + `tests/test_cmd_auth.py` + `tests/test_partition_layout.py` + 四配置 `idf.py build` | v1.5-m3-coredump-epoch / 2026-12-24 |
+| `gateway_ui` (ILI9341 LVGL 双页展示、`ui_ctrl` TWDT、顶栏 BLE/配网双角标、PAGE 3s 长按与 Passkey 覆盖层) | `components/gateway_ui/gateway_ui.c` | `idf.py build` + Wokwi ILI9341/四键手工验收 | v1.5-m3-ui-twdt-badge / 2026-12-24 |
+| `modbus_rtu` (RS485 半双工互斥、离线退避上电继电器同步、`0x06` 异常快返与 `10ms` 帧间隔) | `components/modbus_rtu/modbus_rtu.c` | `tests/test_modbus_protocol.py` + `tests/test_c_host_suite.py` + `idf.py build` | v1.5-m3-modbus-sync / 2026-12-24 |
+| `edge_config` (NVS `"gw_cfg"` 业务参数、`"gw_net"` 原子网络 Blob v2/v1 兼容与 `boot_id` 持久化) | `components/edge_storage/edge_config.c` | `tests/test_c_host_suite.py` + `idf.py build` | v1.5-m2-netcfg-v2 / 2026-12-24 |
+| `edge_cache` (NOR Flash 紧凑缓存 v3、独立锁与无锁原子统计) | `components/edge_storage/edge_storage.c` | `tests/test_c_host_suite.py` | v1.5-m1-storage-wrap / 2026-12-24 |
+| `edge_syslog` (NOR Flash 异步环形日志 v2、独立锁与原子在途刷盘) | `components/edge_storage/edge_syslog.c` | `tests/test_c_host_suite.py` + `idf.py build` | v1.5-m1-storage-wrap / 2026-12-24 |
 | `edge_ota` (双分区 OTA、防降级与防变砖回滚) | `components/edge_ota/edge_ota.c` | `tests/test_cmd_auth.py` + 双配置 `idf.py build` + Wokwi/MQTT 手工验收 | m5-auth-tls-ota / 2026-11-30 |
-| `ble_gateway` (NimBLE LE SC-Only 安全传输、双 GATT 服务、Core 0 `ble_tx` 与禁用桩) | `components/ble_gateway/ble_gateway.c` | `tests/test_c_host_suite.py` (`ble_prov_core`) + 双配置 `idf.py build` + 真机手工验收 | v1.4-m3-ble-gateway / 2026-12-10 |
-| `prov_txn` (纯 C11 两阶段配网事务状态机、`tx_id`、前置互斥与错误码表) | `main/prov_txn.c` | `tests/test_c_host_suite.py` + 双配置 `idf.py build` | v1.4-m3-ble-gateway / 2026-12-10 |
-| `prov_worker` (Core 0 配网事务编排、上行闸门、`force_save`/`net_reset` 与物理窗投递) | `main/prov_worker.c` | `tests/test_c_host_suite.py` + 双配置 `idf.py build` + 真机手工验收 | v1.4-m4-cmd-prov / 2026-12-10 |
+| `ble_gateway` (NimBLE LE SC-Only 安全传输、双 GATT 服务、Core 0 `ble_tx` 序号精确 `NOTIFY_TX` 与禁用桩) | `components/ble_gateway/ble_gateway.c` | `tests/test_c_host_suite.py` (`ble_prov_core`) + 四配置 `idf.py build` + 真机手工验收 | v1.5-m2-ble-seq / 2026-12-24 |
+| `prov_txn` (纯 C11 两阶段配网事务状态机、`tx_id`、MQTT 凭据安全合并与错误码表) | `main/prov_txn.c` | `tests/test_c_host_suite.py` + 四配置 `idf.py build` | v1.5-m2-mqtt-auth / 2026-12-24 |
+| `prov_worker` (Core 0 配网事务编排、上行闸门、`sim_offline` 先回滚再快退与物理窗投递) | `main/prov_worker.c` | `tests/test_c_host_suite.py` + 四配置 `idf.py build` + 真机手工验收 | v1.5-m2-prov-race / 2026-12-24 |
 
 ## 登记块
 
@@ -34,10 +34,10 @@
 ### 模块: `cmd_auth` (下行指令 HMAC-SHA256 与防重放鉴权)
 - Owner: `main/cmd_auth.c`（只读 NVS `"gw_sec"/"cmd_hmac_key"` 密钥缓存 + 16 槽位 `nonce` 环形防重放表）
 - States: `DEV_BYPASS`(`CONFIG_GATEWAY_CMD_AUTH_REQUIRED=n` 且无 `sig` 字段放行；有 `sig` 仍强制校验) `STRICT_ENFORCED`(`CONFIG_GATEWAY_CMD_AUTH_REQUIRED=y` 全量验签)
-- 并发/防重/取消/幂等: 仅在 Core 0 独立高优先级 `cmd_task` 单线程消费 `s_cmd_queue` 时调用；按排序键规范化 JSON（排除 `sig`）计算 `mbedtls_md_hmac(SHA256)` 并常量时间比对；仅在验签通过后写入 `nonce` 防重放环，防止伪造包污染缓存；日志禁止输出密钥或摘要原文。
-- 恢复: SNTP 未对时时平稳退化使用单调运行时间校验 `ts` 时间窗；密钥缺失不崩溃，仅在需验签时拒绝并返回 `"auth_key_missing"`。
-- 跃迁: 收到指令 JSON -> 校验密钥/必填字段 -> 校验时间窗 -> 校验 `nonce` 重放 -> 校验 HMAC-SHA256 -> 记录 `nonce` 放行或返回错误码
-- 错误码: `auth_key_missing`(NVS 未灌装密钥)、`auth_missing`(缺少 `ts`/`nonce`/`sig`)、`auth_expired`(超出时间窗)、`auth_replay`(`nonce` 重放)、`auth_invalid_sig`(签名格式或 HMAC 校验失败)
+- 并发/防重/取消/幂等: 仅在 Core 0 独立高优先级 `cmd_task` 单线程消费 `s_cmd_queue` 时调用；`cmd_auth_verify()` 最入口（早于 `DEV_BYPASS` 与 `"sig"` 提取）递归拒绝整棵 JSON 树的重复键（返 `"invalid_json"`）；按排序键规范化 JSON（排除 `sig`）计算 `mbedtls_md_hmac(SHA256)` 并常量时间比对；仅在验签通过后写入 `nonce` 防重放环，防止伪造包污染缓存；日志禁止输出密钥或摘要原文。
+- 恢复: SNTP 未对时时采用单调运行时间窗并强制签名绑定持久化 `boot_id`（缺失或不等返 `"auth_boot_mismatch"`，防跨重启重放），SNTP 已对时向后兼容（若携带可选 `"boot"` 则须匹配）；密钥缺失不崩溃，仅在需验签时拒绝并返回 `"auth_key_missing"`。
+- 跃迁: 收到指令 JSON -> 入口全树重复键检查 -> 校验密钥/必填字段 -> 校验 `boot_id` 与时间窗 -> 校验 `nonce` 重放 -> 校验 HMAC-SHA256 -> 记录 `nonce` 放行或返回错误码
+- 错误码: `invalid_json`(非对象或含重复键)、`auth_key_missing`(NVS 未灌装密钥)、`auth_missing`(缺少 `ts`/`nonce`/`sig`)、`auth_boot_mismatch`(未对时缺失/不匹配或已对时可选 `boot` 不匹配)、`auth_expired`(超出时间窗)、`auth_replay`(`nonce` 重放)、`auth_invalid_sig`(签名格式或 HMAC 校验失败)
 
 ### 模块: `app_main` (双通道遥测、认证解耦双入口 `cmd_task`、`"gw_net"` 回退加载、BLE/UI 编排与完整内存诊断)
 - Owner: `main/app_main.c` + `main/cmd_handler.c`（`s_live_queue` 深度 1 覆写、`s_history_queue` 深度 64 FIFO、`s_cmd_queue` 深度 16 / `cmd_message_t` 513B；Core 0 独立高优先级 `cmd_task` prio 5 / 6144B + `mqtt_live_task` prio 4 + `mqtt_upload_task` prio 4；启动优先 `edge_net_config_load()` 加载 `"gw_net"`，无有效配置回退编译默认并在 BLE 构建下首次启动自动开 `PHYSICAL` 窗口；接线 `gateway_ui` 长按 3s → `prov_worker`、`ble_gateway` Passkey → `gateway_ui`）
@@ -65,7 +65,7 @@
 
 ### 模块: `edge_config` (NVS `"gw_cfg"` 业务参数、`"gw_net"` 原子网络 Blob 与 `boot_id` 持久化)
 - Owner: `components/edge_storage/edge_config.c`（业务配置命名空间 `"gw_cfg"` 与独立网络凭据命名空间 `"gw_net"` 单键 `"net_cfg"` 均受独立 `s_cfg_mutex` 保护，与 `s_cache_mutex`/`s_syslog_mutex` 完全解耦；启动计数命名空间 `"gw_sys"` 由 `edge_storage.c` 存 `boot_id`）
-- States: 业务配置 `DEFAULTS`(首次启动/已执行 `factory_reset`) / `PERSISTED`(已写入 NVS 并 `nvs_commit`)；网络配置 `NET_ABSENT`(无 `"gw_net"` 或损坏回退编译默认) / `NET_PERSISTED`(有效 `magic=0x47574E43`/`version=1`/`crc32` 308B 零隐式填充原子 Blob)
+- States: 业务配置 `DEFAULTS`(首次启动/已执行 `factory_reset`) / `PERSISTED`(已写入 NVS 并 `nvs_commit`)；网络配置 `NET_ABSENT`(无 `"gw_net"` 或损坏回退编译默认) / `NET_PERSISTED`(有效 `magic=0x47574E43`/`version=2`/`crc32` 436B 含可选 MQTT 账密零隐式填充原子 Blob，无损兼容加载历史 `v1` 308B)
 - 并发/防重/取消/幂等: `edge_storage_init()` 幂等初始化 NVS 并将 `"gw_sys"/"boot_id"` 单调加 1；`edge_config_save()` 与 `edge_net_config_save()` 均在值/规范化 Blob 字节发生变化时才写入并 `nvs_commit()`，降低 Flash 磨损；`edge_net_config_save()` 构造前整体 `memset(0)` 确保确定性 CRC 与字节比较；日志严禁输出 `wifi_pass` 明文。
 - 恢复: `ESP_ERR_NVS_NO_FREE_PAGES`/`ESP_ERR_NVS_NEW_VERSION_FOUND` 自动擦除重建；`"gw_cfg"` 缺失或非法范围回退默认值（`1000ms`、`relay=0`）；`"gw_net"` 缺失、长度不符、`magic`/`version`/`crc32` 校验失败或字符串未 NUL 终止时返回 `ESP_ERR_NOT_FOUND` 并清零输出，调用方回退编译默认值；`edge_config_reset()`（`factory_reset`）仅擦除 `"gw_cfg"`，保留 `"gw_net"`、`"gw_sys"/"boot_id"` 与 `"gw_sec"`；`edge_net_config_reset()` 仅擦除 `"gw_net"`（已空时跳过提交）且不影响 `"gw_cfg"`。
 - 跃迁: `DEFAULTS` + `edge_config_save` -> `PERSISTED`；`PERSISTED` + `edge_config_reset` -> `DEFAULTS`；`NET_ABSENT` + `edge_net_config_save` -> `NET_PERSISTED`；`NET_PERSISTED` + `edge_net_config_reset` -> `NET_ABSENT`
@@ -74,8 +74,8 @@
 ### 模块: `edge_cache` (NOR Flash 紧凑缓存 v3、独立锁与无锁原子统计)
 - Owner: `components/edge_storage/edge_storage.c`（自定义 `cache` 分区，v3 为 `32B` 定长槽位 / `128` 槽每扇区，v2 为 `128B` 定长槽位，独立 `s_cache_mutex` 保护，与 `s_syslog_mutex` 严禁嵌套）
 - States: `EMPTY`(`pending==0`) `ACTIVE`(`0 < pending < max_slots`) `FULL`(`pending == max_slots`)；运行模式分 `V2_COMPAT`（存在未排空 v2 或外部注入的 `PENDING_VERIFY`）与 `V3_COMPACT`（`edge_cache_is_v3_active()==true`）
-- 并发/防重/取消/幂等: 写/读/确认接口受独立 `s_cache_mutex` 保护；`s_cache_pending_cnt`、`s_cache_total_pushed`、`s_cache_total_drained`、`s_cache_corrupt_cnt`、`s_cache_v3_active` 均采用 C11 `_Atomic`，所有只读统计与模式查询完全无锁；由调用方通过 `edge_storage_set_ota_pending_verify(bool)` 注入 OTA 待验证态（默认 `false`，不反向依赖 `app_update`）；v2/v3 均采用两阶段原子提交（先写体部再写 `0x5A5AA5A6`/`0x5A5AA5B6`），逻辑删除与坏槽位作废均通过 NOR 1→0 位清零（`0x5A5AA500`）；`edge_cache_peek_batch()` + `edge_cache_ack_n()` 支持批量 FIFO 读取与确认；判空以 `s_cache_pending_cnt == 0` 为唯一判据。
-- 恢复: `scan_cache_partition()` 采用扇区头索引扫描（先读 256 个扇区首 32B，再仅细扫尾扇区与最新 `SENT` 候选扇区）恢复 `write_off`、`read_off` 与 `pending_count`；v2 排空且固件非 `PENDING_VERIFY` 后在下一扇区边界自动切至 v3。
+- 并发/防重/取消/幂等: 写/读/确认接口受独立 `s_cache_mutex` 保护；`s_cache_pending_cnt`、`s_cache_total_pushed`、`s_cache_total_drained`、`s_cache_corrupt_cnt`、`s_cache_v3_active` 均采用 C11 `_Atomic`，所有只读统计与模式查询完全无锁；由调用方通过 `edge_storage_set_ota_pending_verify(bool)` 注入 OTA 待验证态（默认 `false`，不反向依赖 `app_update`）；v2/v3 均采用两阶段原子提交（先写体部再写 `0x5A5AA5A6`/`0x5A5AA5B6`），逻辑删除与坏槽位作废均按当前格式写入对应 `SENT` 魔数（v2 `0x5A5AA500` / v3 `0x5A5AA5B0`，遵守 NOR 1→0 位清零），`edge_cache_ack_n()` 通过 `edge_cache_is_magic_sent()` 跳过双版本已删除槽位绝不重复扣减 `pending_cnt`；`edge_cache_peek_batch()` + `edge_cache_ack_n()` 支持批量 FIFO 读取与确认；判空以 `s_cache_pending_cnt == 0` 为唯一判据。
+- 恢复: `scan_cache_partition()` 采用扇区头索引扫描 + 32 位 `[1, 0xFFFFFFFE]` 模半环比较 `edge_seq_is_newer()`：Pass 1 仅对 `VALID` 首槽校验 CRC32（坏 CRC 保留 `sec_seq` 并标 `sec_force_fine` 不丢扇区，`SENT` 首槽不验 CRC）；Pass 2 对中间 `VALID` 头扇区探测末槽，仅在 `!sec_force_fine` 且首末槽均有效且模差匹配满扇区槽数时按 O(1) 满算，否则细扫精确恢复 `valid_cnt` 与 `min_valid_off`；v2 排空且固件非 `PENDING_VERIFY` 后在下一扇区边界自动切至 v3。
 - 跃迁: `EMPTY` + `push_record` -> `ACTIVE`；`ACTIVE` + 写满 -> `FULL`；`V2_COMPAT` + `pending==0 && !PENDING_VERIFY` -> `V3_COMPACT`
 - 错误码: `ESP_ERR_NOT_FOUND`(队空)、`ESP_ERR_NOT_SUPPORTED`(`V2_COMPAT` 下调用 `peek_batch`)、`ESP_ERR_INVALID_CRC`(载荷 CRC 损坏并持久化作废)、`ESP_ERR_INVALID_STATE`(记录头非法)、`ESP_ERR_INVALID_SIZE`(调用方缓冲不足)、`ESP_ERR_INVALID_ARG`(空指针/超长)
 
@@ -83,7 +83,7 @@
 - Owner: `components/edge_storage/edge_syslog.c`（自定义 `syslog` 分区，`64B` 定长槽位，`SYSLOG_MAGIC_V2=0xA55B` + 单调 `seq_id` + 截断 `boot_id_lo`；有界队列 `s_log_queue` 深度 `32` + Core 0 低优先级 `syslog_wr` 后台任务 + 独立 `s_syslog_mutex`，与 `s_cache_mutex` 严禁嵌套）
 - States: `EMPTY`(`cnt==0`) `ACTIVE`(`!wrapped`) `WRAPPED`(`s_log_wrapped==true`)
 - 并发/防重/取消/幂等: `s_log_valid_cnt`、`s_log_drop_cnt`、`s_log_inflight` 采用 C11 `_Atomic`，`edge_syslog_count()`/`edge_syslog_drop_count()` 完全无锁；`edge_syslog_write()` 先 `atomic_fetch_add(&s_log_inflight, 1)` 再非阻塞入队，队满立即 `atomic_fetch_sub(1)` 回滚并返回 `ESP_ERR_NO_MEM`；`syslog_wr` 每批最多写 8 条（每条写完立即 `atomic_fetch_sub(&s_log_inflight, 1)`）后释放 `s_syslog_mutex` 并喂 TWDT（`<=500ms`）；受控重启/回滚前调用 `edge_syslog_flush(timeout_ms)` 等待 `s_log_inflight == 0`（消除判空空窗）；旧版 `0xA55A` 条目冷启动安全忽略并在后续擦写回收。
-- 恢复: `scan_syslog_partition()` 按全局最大有效 `seq_id` 定位 `s_log_write_off` 与 `s_log_wrapped`（整槽位非全 `0xFF` 脏槽对齐至下一扇区），消除满环停在扇区边界无 `0xFFFF` 空槽时的误重置缺陷；`edge_syslog_prepare_queue()` 清空残留队列并归零 `s_log_inflight`/`s_log_drop_cnt`。
+- 恢复: `scan_syslog_partition()` 与 `edge_syslog_read_reverse()` 统一采用 32 位 `[1, 0xFFFFFFFE]` 模半环比较 `edge_seq_is_newer()` 定位 `s_log_write_off`、`s_log_wrapped` 与跨回绕倒序读取（整槽位非全 `0xFF` 脏槽对齐至下一扇区），消除满环停在扇区边界无 `0xFFFF` 空槽时的误重置缺陷与回绕截断；`edge_syslog_prepare_queue()` 清空残留队列并归零 `s_log_inflight`/`s_log_drop_cnt`。
 - 跃迁: `EMPTY` + `write`/`flush` -> `ACTIVE`；写满回绕 -> `WRAPPED`；`read_reverse` 遇非 `V2` 或序号逆转停止
 - 错误码: `ESP_ERR_INVALID_STATE`(未初始化或参数空)、`ESP_ERR_INVALID_ARG`(`fmt` 为空)、`ESP_ERR_NO_MEM`(异步队列满丢弃)、`ESP_ERR_TIMEOUT`(`edge_syslog_flush` 超时)
 

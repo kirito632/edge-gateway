@@ -17,6 +17,9 @@ typedef struct {
     bool                wifi_connected;
     bool                mqtt_connected;
     bool                sim_offline;
+    uint8_t             ble_window;    /* 0=none, 1=remote, 2=physical */
+    bool                ble_connected;
+    bool                prov_active;
     char                ip_str[20];
 } gateway_ui_state_t;
 

@@ -34,16 +34,41 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build default configuration (Wokwi / dev)
+      - name: Build four isolated configurations and verify 2.5MB OTA slot budget
         run: |
-          rm -f sdkconfig
-          idf.py reconfigure
-          idf.py build
-          idf.py size
+          set -euo pipefail
+          OTA_LIMIT=$((0x280000))
+          check_bin_size() {
+            local build_dir="$1"
+            local bin_path="${build_dir}/esp32_s3_edge_gateway.bin"
+            local bin_size
+            bin_size=$(stat -c%s "${bin_path}")
+            echo "[size-gate] ${bin_path}: ${bin_size} bytes (limit ${OTA_LIMIT} bytes)"
+            if [ "${bin_size}" -ge "${OTA_LIMIT}" ]; then
+              echo "::error::${bin_path} exceeds 2.5MB OTA slot limit (${bin_size} >= ${OTA_LIMIT})"
+              exit 1
+            fi
+          }
 
-      - name: Build production overlay configuration (with ephemeral signing key)
-        run: |
           trap 'rm -f ota_signing_key.pem' EXIT
           espsecure.py generate_signing_key --version 2 ota_signing_key.pem
-          rm -f sdkconfig
-          SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.prod" idf.py -B build_prod reconfigure build size
+
+          echo "=== 1/4: default (Wokwi / dev) ==="
+          SDKCONFIG_DEFAULTS="sdkconfig.defaults" \
+            idf.py -B build_default -D SDKCONFIG=build_default/sdkconfig reconfigure build size
+          check_bin_size build_default
+
+          echo "=== 2/4: default + ble ==="
+          SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.ble" \
+            idf.py -B build_ble -D SDKCONFIG=build_ble/sdkconfig reconfigure build size
+          check_bin_size build_ble
+
+          echo "=== 3/4: default + prod ==="
+          SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.prod" \
+            idf.py -B build_prod -D SDKCONFIG=build_prod/sdkconfig reconfigure build size
+          check_bin_size build_prod
+
+          echo "=== 4/4: default + prod + ble ==="
+          SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.prod;sdkconfig.defaults.ble" \
+            idf.py -B build_prod_ble -D SDKCONFIG=build_prod_ble/sdkconfig reconfigure build size
+          check_bin_size build_prod_ble

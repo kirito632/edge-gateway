@@ -1,5 +1,6 @@
 # ESP-IDF build & generated artifacts
 build/
+build_default/
 build_prod/
 build_ble/
 build_prod_ble/

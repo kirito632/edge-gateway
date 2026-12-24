@@ -15,8 +15,8 @@
 
 ## Tasks
 
-- [ ] 1. 存储一致性修复、32 位序号模回绕与自包含四配置 CI (`M1 / v1.5.0`: `G1`)
-  - [ ] 1.1 修复 `edge_storage` v3 坏槽作废魔数错配、坏首槽保留细扫/尾槽探测与 32 位 `seq_id` 模回绕比较 ([design.md §2.1](design.md))
+- [x] 1. 存储一致性修复、32 位序号模回绕与自包含四配置 CI (`M1 / v1.5.0`: `G1`)
+  - [x] 1.1 修复 `edge_storage` v3 坏槽作废魔数错配、坏首槽保留细扫/尾槽探测与 32 位 `seq_id` 模回绕比较 ([design.md §2.1](design.md))
     - Meta: `Track: R | Redlines: #2, #6 | Verify: full | Depends on: none`
     - Files: `components/edge_storage/priv_include/storage_internal.h`, `components/edge_storage/edge_cache_v3_codec.c`, `components/edge_storage/edge_storage.c`, `components/edge_storage/edge_syslog.c`, `tests/host_c/test_host_runner.c` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -26,7 +26,7 @@
       - 在 `tests/host_c/test_host_runner.c` 新增「v3 批次夹杂 CRC 坏槽 `peek_batch + ack_n` 计数守恒」「`VALID`/`SENT` 首槽 CRC 损坏不丢同扇区后续有效记录」「中间扇区半写跳槽精确计数」与「`cache`/`syslog` 跨 `0xFFFFFFFE -> 1` 回绕恢复与倒序读取」C 单测。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
 
-  - [ ] 1.2 内置兜底 `cJSON` 解除宿主机 C 单测外部 `IDF_PATH` 硬耦合，并升级 GitHub Actions 四配置隔离 CI 门禁 ([design.md §2.2](design.md))
+  - [x] 1.2 内置兜底 `cJSON` 解除宿主机 C 单测外部 `IDF_PATH` 硬耦合，并升级 GitHub Actions 四配置隔离 CI 门禁 ([design.md §2.2](design.md))
     - Meta: `Track: R | Redlines: #5 | Verify: smoke | Depends on: 1.1`
     - Files: `tests/host_c/vendor/cJSON/cJSON.h`, `tests/host_c/vendor/cJSON/cJSON.c`, `tests/test_c_host_suite.py`, `.github/workflows/ci.yml`
     - Spec:
@@ -34,15 +34,15 @@
       - 更新 `.github/workflows/ci.yml`：`host-tests` 直接离线运行全量 Python + C 单测；`firmware-build` 以独立 `-B <dir> -D SDKCONFIG=<dir>/sdkconfig` 隔离构建 `default`、`default + ble`、`default + prod`、`default + prod + ble` 四套配置（杜绝根目录 `./sdkconfig` 串染），输出 `idf.py size` 并校验各配置 `.bin` 体积小于 `ota_0` 分区上限 `0x280000`（`2.5 MB`）。
     - Offline Gate: 未设置 `IDF_PATH` 下 `python -m unittest discover -s tests -v` 全绿
 
-  - [ ] 1.3 Checkpoint — M1 存储一致性与自包含四配置 CI 门禁收口
+  - [x] 1.3 Checkpoint — M1 存储一致性与自包含四配置 CI 门禁收口
     - Meta: `Track: N | Redlines: none | Verify: full | Depends on: 1.1, 1.2`
     - Files: none
     - Spec:
       - 在无 `IDF_PATH` 与激活 ESP-IDF 两种环境下分别核验全量宿主机单测绿灯，并本地执行四套隔离配置 `idf.py build` 验证零新增警告与分区余量。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + 四配置 `idf.py build` 零新增警告
 
-- [ ] 2. 控制面竞态消除、未对时 `boot_id` 防重放与私有 MQTT 认证 (`M2 / v1.5.1`: `G2`)
-  - [ ] 2.1 修复 BLE `Ops Ack` `NOTIFY_TX` 全路径序号匹配、配网期 `net_reset` 互斥与试连期 `sim_offline` 回滚快退 ([design.md §2.3.1, §2.3.2](design.md))
+- [x] 2. 控制面竞态消除、未对时 `boot_id` 防重放与私有 MQTT 认证 (`M2 / v1.5.1`: `G2`)
+  - [x] 2.1 修复 BLE `Ops Ack` `NOTIFY_TX` 全路径序号匹配、配网期 `net_reset` 互斥与试连期 `sim_offline` 回滚快退 ([design.md §2.3.1, §2.3.2](design.md))
     - Meta: `Track: R | Redlines: #1, #5, #6 | Verify: full | Depends on: 1.3`
     - Files: `components/ble_gateway/ble_gateway.c`, `main/cmd_handler.c`, `main/prov_worker.c`, `tests/test_cmd_auth.py` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -51,7 +51,7 @@
       - 在 `prov_worker.c` 的 `TRIAL_CONNECTING` 轮询中检测到 `net_mqtt_is_sim_offline()` 时，设 `PROV_ERR_SIM_OFFLINE` 转入 `ROLLBACK -> RECOVERING` 调用一次 `net_mqtt_reconfigure` **将 RAM Wi-Fi/MQTT 配置还原为 `old_cfg`**，随后在 `RECOVERING` 检测到 `sim_offline` 时立即以 `recovered=false` 结束等待并打开上行闸门，防止恢复联网后直连未验证新 Broker。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `default` 与 `default + ble` `idf.py build` 零新增警告
 
-  - [ ] 2.2 补齐宿主机 `mbedtls/md.h` HMAC-SHA256 与 `nvs_get_str` 桩并将真实 `main/cmd_auth.c` 编入 C 单测套件 ([design.md §2.3.3](design.md))
+  - [x] 2.2 补齐宿主机 `mbedtls/md.h` HMAC-SHA256 与 `nvs_get_str` 桩并将真实 `main/cmd_auth.c` 编入 C 单测套件 ([design.md §2.3.3](design.md))
     - Meta: `Track: R | Redlines: #5 | Verify: smoke | Depends on: 2.1`
     - Files: `tests/host_c/esp_idf_shim.h`, `tests/host_c/esp_idf_shim.c`, `tests/test_c_host_suite.py`, `tests/host_c/test_host_runner.c`
     - Spec:
@@ -59,7 +59,7 @@
       - 在 `tests/host_c/esp_idf_shim.{h,c}` 实现 `nvs_get_str()`/`nvs_set_str()` 桩及标准 SHA-256 + RFC 2104 HMAC-SHA256 的 `mbedtls_md_info_from_type()` / `mbedtls_md_hmac()` 桩；在 `test_host_runner.c` 建立真实 `cmd_auth.c` 的基线验签、大小写十六进制、16 槽 `nonce` 防重放与篡改不污染缓存 C 单测。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿
 
-  - [ ] 2.3 加固 `cmd_auth` 入口全树重复 JSON 键拒绝与未对时 `boot_id` 签名绑定防跨重启重放 ([design.md §2.3.3](design.md))
+  - [x] 2.3 加固 `cmd_auth` 入口全树重复 JSON 键拒绝与未对时 `boot_id` 签名绑定防跨重启重放 ([design.md §2.3.3](design.md))
     - Meta: `Track: R | Redlines: #1, #3, #5 | Verify: full | Depends on: 2.2`
     - Files: `main/cmd_auth.c`, `tests/host_c/test_host_runner.c`, `tests/test_cmd_auth.py` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -68,7 +68,7 @@
       - 在 `tests/host_c/test_host_runner.c` 与 `tests/test_cmd_auth.py` 同步更新并覆盖双 `"sig"`/双 `"cmd"` 重复键拒绝、已对时兼容及未对时跨 `boot_id` 重放拦截用例。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `default` 与 `default + prod` `idf.py build` 零新增警告
 
-  - [ ] 2.4 扩展 `"gw_net"` 原子 Blob `v2`（向后兼容 `v1`）与纯 C11 `ble_prov_core`（守住 `<= 512B` ATT 上限）支持可选 MQTT 账密 ([design.md §2.4.1, §2.4.2](design.md))
+  - [x] 2.4 扩展 `"gw_net"` 原子 Blob `v2`（向后兼容 `v1`）与纯 C11 `ble_prov_core`（守住 `<= 512B` ATT 上限）支持可选 MQTT 账密 ([design.md §2.4.1, §2.4.2](design.md))
     - Meta: `Track: R | Redlines: #2, #3, #6 | Verify: full | Depends on: 2.3`
     - Files: `components/edge_storage/include/edge_storage.h`, `components/edge_storage/edge_config.c`, `components/ble_gateway/include/ble_prov_core.h`, `components/ble_gateway/ble_prov_core.c`, `tests/host_c/test_host_runner.c` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -76,7 +76,7 @@
       - 在 `ble_prov_core` 中**严格保持 `BLE_PROV_MAX_JSON_LEN = 512U`**（符合蓝牙 ATT 单属性 `512B` 硬上限），支持 `mqtt.username` 与 `mqtt.password` 可选字符串（`0..64B`，禁控制字符）并记录 `has_mqtt_username` / `has_mqtt_password` 标志；在 `test_host_runner.c` 补充 `v1 -> v2` 兼容加载、无变更防磨损及 `<= 512B` 配网 JSON 凭据边界单测。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `default` 与 `default + ble` `idf.py build` 零新增警告
 
-  - [ ] 2.5 扩展 `net_mqtt` 与 `Kconfig.projbuild` 支持可选 MQTT 账号密码认证与全链路脱敏 ([design.md §2.4.2](design.md))
+  - [x] 2.5 扩展 `net_mqtt` 与 `Kconfig.projbuild` 支持可选 MQTT 账号密码认证与全链路脱敏 ([design.md §2.4.2](design.md))
     - Meta: `Track: R | Redlines: #3, #5, #6 | Verify: full | Depends on: 2.4`
     - Files: `components/net_mqtt/include/net_mqtt.h`, `components/net_mqtt/net_mqtt.c`, `main/Kconfig.projbuild` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -84,7 +84,7 @@
       - 在 `net_mqtt` 新增支持可选账号密码的 `net_mqtt_start_ex()` 与 `net_mqtt_reconfigure_ex()`（保留原 `net_mqtt_start()` / `net_mqtt_reconfigure()` 作为空凭据兼容包装），非空时配置 `esp_mqtt_client_config_t` 的 `credentials.username` 与 `credentials.authentication.password`，确保重连与切换握手期间凭据快照线程安全且日志零密码明文泄露。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `default` 与 `default + ble` `idf.py build` 零新增警告
 
-  - [ ] 2.6 在 `prov_txn`、`prov_worker` 与 `app_main` 打通 MQTT 账密快照合并、失败回滚与无条件覆盖启动加载 ([design.md §2.4.2](design.md))
+  - [x] 2.6 在 `prov_txn`、`prov_worker` 与 `app_main` 打通 MQTT 账密快照合并、失败回滚与无条件覆盖启动加载 ([design.md §2.4.2](design.md))
     - Meta: `Track: R | Redlines: #3, #6 | Verify: full | Depends on: 2.5`
     - Files: `main/prov_txn.h`, `main/prov_txn.c`, `main/prov_worker.c`, `main/app_main.c`, `tests/host_c/test_host_runner.c` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -92,7 +92,7 @@
       - 在 `app_main.c` 加载有效 `"gw_net"` 时，只要 `net_cfg.has_mqtt && net_cfg.mqtt.uri[0] != '\0'`，**无条件采用 `net_cfg.mqtt.username` 与 `net_cfg.mqtt.password`（含空串 `""`）覆盖 Kconfig 默认值**，防止切到匿名 Broker 后回退泄漏编译期默认账密；在 `prov_worker.c` 完整接线 `net_mqtt_reconfigure_ex()` 与 `net_reset` 回退，临时快照用毕立即 `memset(0)`。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + 四配置 `idf.py build` 零新增警告
 
-  - [ ] 2.7 Checkpoint — M2 控制面竞态、防重放鉴权与私有 Broker 认证收口
+  - [x] 2.7 Checkpoint — M2 控制面竞态、防重放鉴权与私有 Broker 认证收口
     - Meta: `Track: N | Redlines: none | Verify: full | Depends on: 2.1, 2.2, 2.3, 2.4, 2.5, 2.6`
     - Files: none
     - Spec:
@@ -100,8 +100,8 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + 四配置 `idf.py build` 零新增警告
     - Hardware/Sim Gate: Wokwi 验证默认匿名 Broker 零回归；真机或本地鉴权 Mosquitto 验证错误 MQTT 密码返回 `MQTT_AUTH_FAILED` 并自动回滚恢复旧网
 
-- [ ] 3. Octal PSRAM 安全分流、Coredump 崩溃摘要与硬件/UI 可观测性 (`M3 / v1.5.2`: `G3`)
-  - [ ] 3.1 启用保持无 PSRAM 自动回退的 Octal PSRAM 分流与 NimBLE Host 任务栈余量加固 ([design.md §2.5.1](design.md))
+- [x] 3. Octal PSRAM 安全分流、Coredump 崩溃摘要与硬件/UI 可观测性 (`M3 / v1.5.2`: `G3`)
+  - [x] 3.1 启用保持无 PSRAM 自动回退的 Octal PSRAM 分流与 NimBLE Host 任务栈余量加固 ([design.md §2.5.1](design.md))
     - Meta: `Track: R | Redlines: #1, #5, #6 | Verify: full | Depends on: 2.7`
     - Files: `sdkconfig.defaults`, `sdkconfig.defaults.ble`, `tests/test_partition_layout.py`
     - Spec:
@@ -109,7 +109,7 @@
       - 在 `sdkconfig.defaults.ble` 显式声明 `CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_DEFAULT=y` 并将 `CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE` 调升至 `5120`，保护 GATT Write + `cJSON` 解析栈余量；在 `tests/test_partition_layout.py` 增加对无损回退配置不变量的守护断言（不破坏既有断言）。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + 四配置 `idf.py build` 零新增警告
 
-  - [ ] 3.2 接入 `espcoredump` 组件与堆分配 Flash Coredump 崩溃摘要提取并在 `get_status` 暴露 ([design.md §2.5.2](design.md))
+  - [x] 3.2 接入 `espcoredump` 组件与堆分配 Flash Coredump 崩溃摘要提取并在 `get_status` 暴露 ([design.md §2.5.2](design.md))
     - Meta: `Track: R | Redlines: #5, #6 | Verify: full | Depends on: 3.1`
     - Files: `main/CMakeLists.txt`, `main/app_main.c`, `main/cmd_handler.h`, `main/cmd_handler.c` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -117,7 +117,7 @@
       - 通过 `cmd_handler_ctx_t` 向 `get_status` 向后兼容暴露 `coredump_valid`（布尔）及（有效时）`last_crash: {"task":"...","pc":"0x...","cause":N}`。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + 四配置 `idf.py build` 零新增警告
 
-  - [ ] 3.3 收敛 `modbus_rtu` 遵循离线退避且防 NVS 误覆写的上电继电器同步、`0x06` 异常帧快返与 `10ms` 帧间间隔 ([design.md §2.5.3](design.md))
+  - [x] 3.3 收敛 `modbus_rtu` 遵循离线退避且防 NVS 误覆写的上电继电器同步、`0x06` 异常帧快返与 `10ms` 帧间间隔 ([design.md §2.5.3](design.md))
     - Meta: `Track: R | Redlines: #1, #6 | Verify: full | Depends on: 3.2`
     - Files: `components/modbus_rtu/include/modbus_rtu.h`, `components/modbus_rtu/modbus_rtu.c`, `main/app_main.c`, `main/cmd_handler.c`, `tests/host_c/test_host_runner.c` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -125,7 +125,7 @@
       - 将 `modbus_write_single_register()` 硬件读取改为两段式（先读 3B 头识别 `0x86` 异常帧补读 2B CRC 快返，正常回显补读 5B），将 `modbus_poll_all()` 在线从站帧间延时收敛至 `10ms`，并在 `test_host_runner.c` 补充 `0x06` 异常帧快返与上电继电器退避同步单测。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `idf.py build` 零新增警告
 
-  - [ ] 3.4 扩容 `160B` 在线发送缓冲支持遥测可选 `epoch`，并为 `gateway_ui` 接入 `ui_ctrl` TWDT 与 `< 250ms` 跃迁双角标指示 ([design.md §2.5.3, §2.5.4](design.md))
+  - [x] 3.4 扩容 `160B` 在线发送缓冲支持遥测可选 `epoch`，并为 `gateway_ui` 接入 `ui_ctrl` TWDT 与 `< 250ms` 跃迁双角标指示 ([design.md §2.5.3, §2.5.4](design.md))
     - Meta: `Track: R | Redlines: #1, #5, #6 | Verify: full | Depends on: 3.3`
     - Files: `main/telemetry_service.c`, `tests/test_dual_channel_payload.py`, `components/gateway_ui/include/gateway_ui.h`, `components/gateway_ui/gateway_ui.c`, `components/gateway_ui/ui_screen_main.c` (sync: `ai-workflow/STATES.md`)
     - Spec:
@@ -134,7 +134,7 @@
       - 在 `ui_screen_main.c` 将顶栏左标题精简为 `"ESP32-S3"`，并排无遮挡展示蓝牙/配网副角标（统一文案：`PROV...` / `BLE PHY` / `BLE REM` / `BLE ON`，空闲隐藏）与原有网络主角标（`SIM OFF` / `MQTT ON` 等）。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + `default` 与 `default + ble` `idf.py build` 零新增警告
 
-  - [ ] 3.5 Checkpoint — M3 PSRAM 分流、崩溃摘要诊断与硬件/UI 可观测性收口
+  - [x] 3.5 Checkpoint — M3 PSRAM 分流、崩溃摘要诊断与硬件/UI 可观测性收口
     - Meta: `Track: N | Redlines: none | Verify: full | Depends on: 3.1, 3.2, 3.3, 3.4`
     - Files: none
     - Spec:
@@ -142,8 +142,8 @@
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿 + 四配置 `idf.py build` 零新增警告
     - Hardware/Sim Gate: Wokwi 验证默认配置与无 PSRAM 降级正常启动、UI 息屏唤醒与遥测 `epoch` 字段；真机（`default + ble`）验证 `60s` 慢采样下长按 `PAGE` 3s 仍在 `< 250ms` 内并排显示 `BLE PHY` 副角标及内部 SRAM 余量提升
 
-- [ ] 4. 全仓架构文档与工作流索引对齐收口 (`M4 / v1.5.3`: `G4`)
-  - [ ] 4.1 同步更新 `README.md`、`docs/` 三篇架构专文与 `ai-workflow/MEMORY.md` 至 `v1.5` 真实实现
+- [x] 4. 全仓架构文档与工作流索引对齐收口 (`M4 / v1.5.3`: `G4`)
+  - [x] 4.1 同步更新 `README.md`、`docs/` 三篇架构专文与 `ai-workflow/MEMORY.md` 至 `v1.5` 真实实现
     - Meta: `Track: N | Redlines: none | Verify: smoke | Depends on: 3.5`
     - Files: `README.md`, `docs/freertos-dual-core-architecture.md`, `docs/flash-storage-write-and-delete.md`, `docs/project-overview-and-interview.md`, `ai-workflow/MEMORY.md`
     - Spec:
@@ -153,7 +153,7 @@
       - 更新 `ai-workflow/MEMORY.md`（保持 `<= 100` 行且完整保留 `AGENTS.md` 验证命令）：同步拆分后的 `main/` 与 `components/` 模块清单。
     - Offline Gate: `python -m unittest discover -s tests -v` 全绿（含 `test_ai_workflow_sync.py` 100 行预算与零控制字符检查）
 
-  - [ ] 4.2 Checkpoint — `v1.5` 全量四配置构建、宿主机单测、Wokwi 与真机回归冻结
+  - [x] 4.2 Checkpoint — `v1.5` 全量四配置构建、宿主机单测、Wokwi 与真机回归冻结
     - Meta: `Track: N | Redlines: none | Verify: full | Depends on: 4.1`
     - Files: none
     - Spec:

@@ -3,6 +3,7 @@
 #include "edge_storage.h"
 
 #include "esp_log.h"
+#include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "freertos/semphr.h"
 
@@ -225,6 +226,10 @@ static void handle_page_short_press(int64_t now_us)
 static void ui_ctrl_task(void *arg)
 {
     (void)arg;
+    esp_err_t wdt_err = esp_task_wdt_add(NULL);
+    if (wdt_err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_task_wdt_add(ui_ctrl) failed: %s", esp_err_to_name(wdt_err));
+    }
     int64_t last_net_us        = 0;
     int64_t last_page_touch_us = 0;
     int64_t last_page_edge_us  = 0;
@@ -238,8 +243,10 @@ static void ui_ctrl_task(void *arg)
     bool    passkey_active      = false;
 
     while (1) {
+        (void)esp_task_wdt_reset();
         uint32_t notify_bits = 0;
         (void)xTaskNotifyWait(0, 0xFFFFFFFFU, &notify_bits, pdMS_TO_TICKS(100));
+        (void)esp_task_wdt_reset();
         int64_t now_us = esp_timer_get_time();
 
         /* 0. Touch wake / activity heartbeat */

@@ -29,6 +29,7 @@ SHIM_FORWARD_HEADERS = (
     "freertos/task.h",
     "esp_task_wdt.h",
     "driver/uart.h",
+    "mbedtls/md.h",
 )
 
 
@@ -62,22 +63,38 @@ class TestHostCSuite(unittest.TestCase):
                 "Install gcc/clang/MinGW-w64 or set HOST_CC to run the host C suite."
             )
 
-        idf_path_env = os.environ.get("IDF_PATH", "").strip()
-        if not idf_path_env:
-            self.fail(
-                "IDF_PATH environment variable is not set. "
-                "Set IDF_PATH (or initialize ESP-IDF) so host C tests can compile "
-                "$IDF_PATH/components/json/cJSON/cJSON.c."
-            )
-        cjson_dir = Path(idf_path_env) / "components" / "json" / "cJSON"
+        cjson_dir = HOST_C_DIR / "vendor" / "cJSON"
         cjson_src = cjson_dir / "cJSON.c"
-        if not cjson_src.is_file():
-            self.fail(f"ESP-IDF cJSON source not found at: {cjson_src}")
 
-        with tempfile.TemporaryDirectory(prefix="gw_host_c_") as tmp:
+        idf_path_env = os.environ.get("IDF_PATH", "").strip()
+        if idf_path_env:
+            idf_cjson_dir = Path(idf_path_env) / "components" / "json" / "cJSON"
+            idf_cjson_src = idf_cjson_dir / "cJSON.c"
+            if idf_cjson_src.is_file() and os.access(idf_cjson_src, os.R_OK):
+                try:
+                    with idf_cjson_src.open("rb") as fh:
+                        fh.read(16)
+                    cjson_dir = idf_cjson_dir
+                    cjson_src = idf_cjson_src
+                except OSError:
+                    pass
+
+        if not cjson_src.is_file():
+            self.fail(f"cJSON source not found at: {cjson_src}")
+
+        tmp_parent = None
+        if not tempfile.gettempdir().isascii():
+            tmp_parent = HOST_C_DIR
+
+        with tempfile.TemporaryDirectory(prefix="gw_host_c_", dir=tmp_parent) as tmp:
             tmp_path = Path(tmp)
             inc_dir = tmp_path / "shim_inc"
             _write_forwarding_headers(inc_dir)
+
+            sub_env = os.environ.copy()
+            if tmp_parent is not None:
+                sub_env["TMP"] = str(tmp_path)
+                sub_env["TEMP"] = str(tmp_path)
 
             cjson_obj = tmp_path / "cJSON.o"
             cjson_cmd = [
@@ -90,7 +107,9 @@ class TestHostCSuite(unittest.TestCase):
                 "-o",
                 str(cjson_obj),
             ]
-            cjson_res = subprocess.run(cjson_cmd, capture_output=True, text=True, check=False)
+            cjson_res = subprocess.run(
+                cjson_cmd, capture_output=True, text=True, errors="replace", env=sub_env, check=False
+            )
             self.assertEqual(
                 cjson_res.returncode,
                 0,
@@ -111,6 +130,7 @@ class TestHostCSuite(unittest.TestCase):
                 ROOT / "components" / "modbus_rtu" / "modbus_rtu.c",
                 ROOT / "components" / "ble_gateway" / "ble_prov_core.c",
                 ROOT / "main" / "prov_txn.c",
+                ROOT / "main" / "cmd_auth.c",
             ]
             cmd = [
                 cc,
@@ -134,7 +154,9 @@ class TestHostCSuite(unittest.TestCase):
                 "-o",
                 str(exe_path),
             ]
-            compile_res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            compile_res = subprocess.run(
+                cmd, capture_output=True, text=True, errors="replace", env=sub_env, check=False
+            )
             self.assertEqual(
                 compile_res.returncode,
                 0,
@@ -142,7 +164,9 @@ class TestHostCSuite(unittest.TestCase):
                 f"STDOUT:\n{compile_res.stdout}\nSTDERR:\n{compile_res.stderr}",
             )
 
-            run_res = subprocess.run([str(exe_path)], capture_output=True, text=True, check=False)
+            run_res = subprocess.run(
+                [str(exe_path)], capture_output=True, text=True, errors="replace", env=sub_env, check=False
+            )
             self.assertEqual(
                 run_res.returncode,
                 0,

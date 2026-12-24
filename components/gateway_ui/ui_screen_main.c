@@ -11,9 +11,18 @@ typedef enum {
     NET_BADGE_WIFI_WAIT,
 } net_badge_state_t;
 
+typedef enum {
+    BLE_BADGE_HIDDEN = 0,
+    BLE_BADGE_PROV,
+    BLE_BADGE_PHY,
+    BLE_BADGE_REM,
+    BLE_BADGE_ON,
+} ble_badge_state_t;
+
 typedef struct {
     bool              initialized;
     net_badge_state_t badge;
+    ble_badge_state_t ble_badge;
     char              temp_str[24];
     int32_t           temp_bar;
     char              humi_str[24];
@@ -29,6 +38,7 @@ static main_render_cache_t s_main_cache = {0};
 
 static lv_obj_t *s_scr_main      = NULL;
 static lv_obj_t *s_lbl_net_badge = NULL;
+static lv_obj_t *s_lbl_ble_badge = NULL;
 static lv_obj_t *s_lbl_temp_val  = NULL;
 static lv_obj_t *s_bar_temp      = NULL;
 static lv_obj_t *s_lbl_humi_val  = NULL;
@@ -135,7 +145,7 @@ lv_obj_t *ui_screen_main_build(void)
     lv_obj_clear_flag(topbar, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *lbl_brand = lv_label_create(topbar);
-    lv_label_set_text(lbl_brand, "ESP32-S3 GATEWAY");
+    lv_label_set_text(lbl_brand, "ESP32-S3");
     lv_obj_set_pos(lbl_brand, 8, 9);
     lv_obj_set_style_text_font(lbl_brand, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(lbl_brand, COL_CYAN, 0);
@@ -150,6 +160,18 @@ lv_obj_t *ui_screen_main_build(void)
     lv_obj_set_style_pad_hor(s_lbl_net_badge, 6, 0);
     lv_obj_set_style_pad_ver(s_lbl_net_badge, 2, 0);
     lv_obj_set_style_radius(s_lbl_net_badge, 4, 0);
+
+    s_lbl_ble_badge = lv_label_create(topbar);
+    lv_label_set_text(s_lbl_ble_badge, "");
+    lv_obj_set_style_text_font(s_lbl_ble_badge, &lv_font_montserrat_12, 0);
+    lv_obj_set_style_text_color(s_lbl_ble_badge, COL_TEXT_MAIN, 0);
+    lv_obj_set_style_bg_color(s_lbl_ble_badge, COL_CYAN, 0);
+    lv_obj_set_style_bg_opa(s_lbl_ble_badge, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_hor(s_lbl_ble_badge, 5, 0);
+    lv_obj_set_style_pad_ver(s_lbl_ble_badge, 2, 0);
+    lv_obj_set_style_radius(s_lbl_ble_badge, 4, 0);
+    lv_obj_align_to(s_lbl_ble_badge, s_lbl_net_badge, LV_ALIGN_OUT_LEFT_MID, -4, 0);
+    lv_obj_set_hidden(s_lbl_ble_badge, true);
 
     /* Three Telemetry Cards */
     create_metric_card(s_scr_main, 42,  "TEMPERATURE", COL_ORANGE, &s_lbl_temp_val,  &s_bar_temp,  0, 50);
@@ -223,10 +245,45 @@ void ui_screen_main_refresh_locked(void)
         badge_text = "WIFI...";
         badge_col  = COL_RED;
     }
-    if (force || badge != s_main_cache.badge) {
+    bool net_badge_changed = (force || badge != s_main_cache.badge);
+    if (net_badge_changed) {
         lv_label_set_text(s_lbl_net_badge, badge_text);
         lv_obj_set_style_bg_color(s_lbl_net_badge, badge_col, 0);
+        lv_obj_align(s_lbl_net_badge, LV_ALIGN_RIGHT_MID, -8, 0);
         s_main_cache.badge = badge;
+    }
+
+    /* Secondary BLE / Provisioning Badge (side-by-side left of net badge, hidden when idle) */
+    ble_badge_state_t ble_badge = BLE_BADGE_HIDDEN;
+    const char *ble_text = "";
+    lv_color_t  ble_col  = COL_CYAN;
+    if (snap.prov_active) {
+        ble_badge = BLE_BADGE_PROV;
+        ble_text  = "PROV...";
+        ble_col   = COL_CYAN;
+    } else if (snap.ble_window == 2U) {
+        ble_badge = BLE_BADGE_PHY;
+        ble_text  = "BLE PHY";
+        ble_col   = COL_AMBER;
+    } else if (snap.ble_window == 1U) {
+        ble_badge = BLE_BADGE_REM;
+        ble_text  = "BLE REM";
+        ble_col   = COL_CYAN;
+    } else if (snap.ble_connected) {
+        ble_badge = BLE_BADGE_ON;
+        ble_text  = "BLE ON";
+        ble_col   = COL_GREEN;
+    }
+    if (force || ble_badge != s_main_cache.ble_badge || net_badge_changed) {
+        if (ble_badge == BLE_BADGE_HIDDEN) {
+            lv_obj_set_hidden(s_lbl_ble_badge, true);
+        } else {
+            lv_label_set_text(s_lbl_ble_badge, ble_text);
+            lv_obj_set_style_bg_color(s_lbl_ble_badge, ble_col, 0);
+            lv_obj_set_hidden(s_lbl_ble_badge, false);
+            lv_obj_align_to(s_lbl_ble_badge, s_lbl_net_badge, LV_ALIGN_OUT_LEFT_MID, -4, 0);
+        }
+        s_main_cache.ble_badge = ble_badge;
     }
 
     /* Telemetry Values & Bars (dirty-checked) */

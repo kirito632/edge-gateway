@@ -21,7 +21,8 @@
 
 static const char *TAG = "modbus_rtu";
 static int s_uart_num = UART_NUM_1;
-static volatile bool s_relay_state = false;
+static volatile bool s_relay_desired = false;
+static volatile bool s_relay_synced  = true;
 static SemaphoreHandle_t s_bus_mutex = NULL;
 
 /* Precomputed Modbus CRC-16 (polynomial 0x8005, reflected 0xA001) lookup tables */
@@ -111,7 +112,9 @@ uint16_t modbus_crc16(const uint8_t *data, size_t len)
 
 esp_err_t modbus_rtu_init(int uart_num, int tx_pin, int rx_pin, int baud_rate)
 {
-    s_uart_num = uart_num;
+    s_uart_num      = uart_num;
+    s_relay_desired = false;
+    s_relay_synced  = true;
     for (size_t i = 0; i < MODBUS_DEV_COUNT; i++) {
         s_dev_list[i].err_cnt = 0;
         s_dev_list[i].online  = false;
@@ -263,10 +266,11 @@ esp_err_t modbus_write_single_register(uint8_t addr, uint16_t reg_addr, uint16_t
     tx[7] = (crc >> 8) & 0xFF;
 
 #if defined(CONFIG_GATEWAY_SIMULATE_SENSOR) || defined(SIMULATE_SENSOR)
-    s_relay_state = (value != 0);
+    s_relay_desired = (value != 0);
+    s_relay_synced  = true;
     ESP_LOGI(TAG, "SIM Modbus 0x06 TX: %02X %02X %02X %02X %02X %02X %02X %02X (relay=%s)",
              tx[0], tx[1], tx[2], tx[3], tx[4], tx[5], tx[6], tx[7],
-             s_relay_state ? "ON" : "OFF");
+             s_relay_desired ? "ON" : "OFF");
     return ESP_OK;
 #else
     if (s_bus_mutex && xSemaphoreTake(s_bus_mutex, pdMS_TO_TICKS(MODBUS_BUS_LOCK_TIMEOUT_MS)) != pdTRUE) {
@@ -278,14 +282,38 @@ esp_err_t modbus_write_single_register(uint8_t addr, uint16_t reg_addr, uint16_t
     uart_write_bytes(s_uart_num, tx, sizeof(tx));
     uart_wait_tx_done(s_uart_num, pdMS_TO_TICKS(100));
 
+    /* Two-stage read: 3-byte header first so 5-byte 0x86 exception frames fail fast */
     uint8_t rx[16] = {0};
-    int rx_len = uart_read_bytes(s_uart_num, rx, 8, pdMS_TO_TICKS(300));
-    if (rx_len == 5 && rx[0] == addr && rx[1] == (0x06 | 0x80)) {
-        ESP_LOGW(TAG, "Modbus 0x06 exception response: code=0x%02X", rx[2]);
+    int hdr_len = uart_read_bytes(s_uart_num, rx, 3, pdMS_TO_TICKS(300));
+    if (hdr_len != 3) {
+        err = ESP_ERR_TIMEOUT;
+        goto unlock;
+    }
+    if (rx[0] != addr) {
         err = ESP_ERR_INVALID_RESPONSE;
         goto unlock;
     }
-    if (rx_len != 8) {
+    if (rx[1] == (uint8_t)(0x06U | 0x80U)) {
+        int crc_tail = uart_read_bytes(s_uart_num, rx + 3, 2, pdMS_TO_TICKS(50));
+        if (crc_tail == 2) {
+            uint16_t crc_calc = modbus_crc16(rx, 3);
+            uint16_t crc_recv = (uint16_t)rx[3] | ((uint16_t)rx[4] << 8);
+            if (crc_calc != crc_recv) {
+                err = ESP_ERR_INVALID_CRC;
+                goto unlock;
+            }
+        }
+        ESP_LOGW(TAG, "Modbus 0x06 exception response: addr=0x%02X code=0x%02X", addr, rx[2]);
+        err = ESP_ERR_INVALID_RESPONSE;
+        goto unlock;
+    }
+    if (rx[1] != 0x06U) {
+        err = ESP_ERR_INVALID_RESPONSE;
+        goto unlock;
+    }
+
+    int tail_len = uart_read_bytes(s_uart_num, rx + 3, 5, pdMS_TO_TICKS(300));
+    if (tail_len != 5) {
         err = ESP_ERR_TIMEOUT;
         goto unlock;
     }
@@ -301,7 +329,8 @@ esp_err_t modbus_write_single_register(uint8_t addr, uint16_t reg_addr, uint16_t
         goto unlock;
     }
 
-    s_relay_state = (value != 0);
+    s_relay_desired = (value != 0);
+    s_relay_synced  = true;
 
 unlock:
     if (s_bus_mutex) {
@@ -311,9 +340,23 @@ unlock:
 #endif
 }
 
+void modbus_set_desired_relay_state(bool on)
+{
+    s_relay_desired = on;
+    s_relay_synced  = false;
+    (void)modbus_write_single_register(MODBUS_RELAY_SLAVE_ADDR,
+                                       MODBUS_RELAY_REG_ADDR,
+                                       on ? 1U : 0U);
+}
+
+bool modbus_is_relay_synced(void)
+{
+    return s_relay_synced;
+}
+
 bool modbus_get_relay_state(void)
 {
-    return s_relay_state;
+    return s_relay_desired;
 }
 
 uint8_t modbus_get_quality_mask(void)
@@ -373,6 +416,30 @@ void modbus_poll_all(gateway_telemetry_t *out_telemetry)
             continue;
         }
 
+        if (i == 0 && !s_relay_synced) {
+            if (modbus_write_single_register(MODBUS_RELAY_SLAVE_ADDR,
+                                             MODBUS_RELAY_REG_ADDR,
+                                             s_relay_desired ? 1U : 0U) != ESP_OK) {
+                if (dev->err_cnt < UINT16_MAX) {
+                    dev->err_cnt++;
+                }
+                if (dev->err_cnt >= MODBUS_OFFLINE_ERR_THRESHOLD) {
+                    dev->online = false;
+                    if (bo->backoff_cycles == 0U) {
+                        bo->backoff_cycles = MODBUS_BACKOFF_MIN_CYCLES;
+                    } else if (bo->backoff_cycles < MODBUS_BACKOFF_MAX_CYCLES) {
+                        uint8_t next = (uint8_t)(bo->backoff_cycles * 2U);
+                        bo->backoff_cycles = (next > MODBUS_BACKOFF_MAX_CYCLES)
+                                                 ? MODBUS_BACKOFF_MAX_CYCLES
+                                                 : next;
+                    }
+                    bo->skip_remaining = bo->backoff_cycles;
+                }
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+        }
+
         if (modbus_read_registers(dev->dev_addr, dev->func, dev->reg_start,
                                   dev->reg_num, regs) == ESP_OK) {
             dev->err_cnt = 0;
@@ -402,7 +469,7 @@ void modbus_poll_all(gateway_telemetry_t *out_telemetry)
                 bo->skip_remaining = bo->backoff_cycles;
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(50));
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 
     if (out_telemetry) {

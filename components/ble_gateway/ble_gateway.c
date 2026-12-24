@@ -157,6 +157,7 @@ typedef struct {
     ble_ctrl_tx_kind_t kind;
     uint16_t           conn_handle;
     uint32_t           conn_gen;
+    uint32_t           ack_seq;
     uint16_t           len;
     char               data[BLE_NOTIFY_MAX_PAYLOAD];
 } ble_ctrl_tx_item_t;
@@ -193,7 +194,36 @@ static char     s_ops_result_cache[BLE_GW_OPS_RESULT_MAX_LEN + 1U];
 static size_t   s_ops_result_len      = 0U;
 static uint32_t s_ops_result_conn_gen = 0U;
 
-static atomic_bool s_waiting_ops_ack_tx = ATOMIC_VAR_INIT(false);
+static atomic_uint_fast32_t s_ops_ack_seq               = ATOMIC_VAR_INIT(0U);
+static atomic_uint_fast32_t s_latest_ops_ack_target_seq = ATOMIC_VAR_INIT(0U);
+static atomic_uint_fast32_t s_inflight_ops_ack_seq      = ATOMIC_VAR_INIT(0U);
+static atomic_uint_fast32_t s_completed_ops_ack_seq     = ATOMIC_VAR_INIT(0U);
+
+static void complete_ops_ack_seq(uint32_t seq)
+{
+    uint32_t cur = (uint32_t)atomic_load_explicit(&s_completed_ops_ack_seq, memory_order_acquire);
+    while ((int32_t)(seq - cur) > 0) {
+        uint_fast32_t expected = cur;
+        if (atomic_compare_exchange_weak_explicit(&s_completed_ops_ack_seq,
+                                                  &expected,
+                                                  seq,
+                                                  memory_order_release,
+                                                  memory_order_acquire)) {
+            break;
+        }
+        cur = (uint32_t)expected;
+    }
+    if (s_notify_tx_sem) {
+        xSemaphoreGive(s_notify_tx_sem);
+    }
+}
+
+static void complete_all_pending_ops_acks(void)
+{
+    uint32_t target = (uint32_t)atomic_load_explicit(&s_latest_ops_ack_target_seq,
+                                                     memory_order_acquire);
+    complete_ops_ack_seq(target);
+}
 
 static int ble_gap_event_cb(struct ble_gap_event *event, void *arg);
 static void ble_start_advertising_locked(void);
@@ -299,6 +329,7 @@ static void ble_on_reset(int reason)
         xSemaphoreGive(s_ble_mutex);
     }
     notify_passkey_display(false, 0U);
+    complete_all_pending_ops_acks();
 }
 
 static void ble_on_sync(void)
@@ -376,9 +407,7 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
                 }
                 xSemaphoreGive(s_ble_mutex);
             }
-            if (atomic_exchange(&s_waiting_ops_ack_tx, false) && s_notify_tx_sem) {
-                xSemaphoreGive(s_notify_tx_sem);
-            }
+            complete_all_pending_ops_acks();
             return 0;
         }
 
@@ -482,8 +511,10 @@ static int ble_gap_event_cb(struct ble_gap_event *event, void *arg)
 
         case BLE_GAP_EVENT_NOTIFY_TX: {
             if (event->notify_tx.attr_handle == g_ble_gw_ops_ack_val_handle) {
-                if (atomic_exchange(&s_waiting_ops_ack_tx, false) && s_notify_tx_sem) {
-                    xSemaphoreGive(s_notify_tx_sem);
+                uint32_t inflight = (uint32_t)atomic_load_explicit(&s_inflight_ops_ack_seq,
+                                                                   memory_order_acquire);
+                if (inflight != 0U) {
+                    complete_ops_ack_seq(inflight);
                 }
             }
             return 0;
@@ -514,11 +545,15 @@ static void send_notify_mtu_safe(uint16_t conn_handle,
                                  uint16_t attr_handle,
                                  const char *payload,
                                  size_t len,
-                                 bool is_ops_ack)
+                                 bool is_ops_ack,
+                                 uint32_t ack_seq)
 {
     uint16_t mtu = ble_att_mtu(conn_handle);
     uint16_t eff = ble_prov_eff_mtu(mtu);
     if (eff == 0U) {
+        if (is_ops_ack) {
+            complete_ops_ack_seq(ack_seq);
+        }
         return;
     }
 
@@ -534,6 +569,7 @@ static void send_notify_mtu_safe(uint16_t conn_handle,
             int n = snprintf(fallback, sizeof(fallback),
                              "{\"ok\":%d,\"m\":%d}", ok_flag ? 1 : 0, more_flag ? 1 : 0);
             if (n <= 0 || (size_t)n > eff) {
+                complete_ops_ack_seq(ack_seq);
                 return;
             }
             tx_ptr = fallback;
@@ -553,17 +589,20 @@ static void send_notify_mtu_safe(uint16_t conn_handle,
     struct os_mbuf *om = ble_hs_mbuf_from_flat(tx_ptr, (uint16_t)tx_len);
     if (!om) {
         ESP_LOGW(TAG, "ble_hs_mbuf_from_flat OOM");
+        if (is_ops_ack) {
+            complete_ops_ack_seq(ack_seq);
+        }
         return;
     }
 
     if (is_ops_ack) {
-        atomic_store(&s_waiting_ops_ack_tx, true);
+        atomic_store_explicit(&s_inflight_ops_ack_seq, ack_seq, memory_order_release);
     }
     int rc = ble_gatts_notify_custom(conn_handle, attr_handle, om);
     if (rc != 0) {
         ESP_LOGW(TAG, "ble_gatts_notify_custom failed: rc=%d", rc);
-        if (is_ops_ack && atomic_exchange(&s_waiting_ops_ack_tx, false) && s_notify_tx_sem) {
-            xSemaphoreGive(s_notify_tx_sem);
+        if (is_ops_ack) {
+            complete_ops_ack_seq(ack_seq);
         }
     }
 }
@@ -619,12 +658,11 @@ static void ble_tx_task(void *arg)
             if (can_send && is_conn_authenticated(item.conn_handle)) {
                 send_notify_mtu_safe(item.conn_handle, attr_handle,
                                      item.data, item.len,
-                                     item.kind == BLE_CTRL_TX_OPS_ACK);
+                                     item.kind == BLE_CTRL_TX_OPS_ACK,
+                                     item.ack_seq);
             } else if (item.kind == BLE_CTRL_TX_OPS_ACK) {
-                /* Stale connection or unsubscribed: unblock wait_notify_tx immediately */
-                if (atomic_exchange(&s_waiting_ops_ack_tx, false) && s_notify_tx_sem) {
-                    xSemaphoreGive(s_notify_tx_sem);
-                }
+                /* Stale connection or unsubscribed: advance completion seq so waiter never hangs */
+                complete_ops_ack_seq(item.ack_seq);
             }
         }
 
@@ -663,11 +701,11 @@ static void ble_tx_task(void *arg)
                                                   dev_buf, sizeof(dev_buf),
                                                   &dev_len, &degraded)) {
                     send_notify_mtu_safe(cur_handle, g_ble_gw_dev_status_val_handle,
-                                         dev_buf, dev_len, false);
+                                         dev_buf, dev_len, false, 0U);
                 }
             } else {
                 send_notify_mtu_safe(cur_handle, g_ble_gw_dev_status_val_handle,
-                                     dev_buf, dev_len, false);
+                                     dev_buf, dev_len, false, 0U);
             }
         }
     }
@@ -1133,18 +1171,21 @@ esp_err_t ble_gateway_send_ops_ack(uint16_t conn_handle,
         }
     }
 
+    uint32_t seq = (uint32_t)atomic_fetch_add_explicit(&s_ops_ack_seq, 1U, memory_order_acq_rel) + 1U;
     ble_ctrl_tx_item_t item;
     memset(&item, 0, sizeof(item));
     item.kind        = BLE_CTRL_TX_OPS_ACK;
     item.conn_handle = conn_handle;
     item.conn_gen    = conn_gen;
+    item.ack_seq     = seq;
     item.len         = (uint16_t)((ack_len > BLE_NOTIFY_MAX_PAYLOAD) ? BLE_NOTIFY_MAX_PAYLOAD : ack_len);
     memcpy(item.data, ack_json, item.len);
 
-    if (s_notify_tx_sem) {
-        (void)xSemaphoreTake(s_notify_tx_sem, 0);
+    if (xQueueSend(s_ctrl_tx_queue, &item, 0) != pdTRUE) {
+        return ESP_ERR_NO_MEM;
     }
-    return (xQueueSend(s_ctrl_tx_queue, &item, 0) == pdTRUE) ? ESP_OK : ESP_ERR_NO_MEM;
+    atomic_store_explicit(&s_latest_ops_ack_target_seq, seq, memory_order_release);
+    return ESP_OK;
 }
 
 esp_err_t ble_gateway_wait_notify_tx(uint32_t timeout_ms)
@@ -1152,16 +1193,24 @@ esp_err_t ble_gateway_wait_notify_tx(uint32_t timeout_ms)
     if (!s_enabled || !s_notify_tx_sem) {
         return ESP_OK;
     }
-    uint32_t elapsed = 0U;
-    while (elapsed < timeout_ms) {
-        uint32_t slice = (timeout_ms - elapsed > 500U) ? 500U : (timeout_ms - elapsed);
-        if (xSemaphoreTake(s_notify_tx_sem, pdMS_TO_TICKS(slice)) == pdTRUE) {
+    uint32_t target = (uint32_t)atomic_load_explicit(&s_latest_ops_ack_target_seq,
+                                                     memory_order_acquire);
+    int64_t deadline_us = esp_timer_get_time() + ((int64_t)timeout_ms * 1000LL);
+    while (1) {
+        uint32_t done = (uint32_t)atomic_load_explicit(&s_completed_ops_ack_seq,
+                                                       memory_order_acquire);
+        if ((int32_t)(done - target) >= 0 || !ble_gateway_is_connected()) {
             return ESP_OK;
         }
-        elapsed += slice;
+        int64_t rem_us = deadline_us - esp_timer_get_time();
+        if (rem_us <= 0) {
+            return ESP_ERR_TIMEOUT;
+        }
+        uint32_t rem_ms = (uint32_t)((rem_us + 999LL) / 1000LL);
+        uint32_t slice = (rem_ms > 500U) ? 500U : rem_ms;
+        (void)xSemaphoreTake(s_notify_tx_sem, pdMS_TO_TICKS(slice));
         (void)esp_task_wdt_reset();
     }
-    return ESP_ERR_TIMEOUT;
 }
 
 UBaseType_t ble_gateway_get_tx_task_hwm(void)

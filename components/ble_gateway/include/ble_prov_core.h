@@ -13,6 +13,8 @@ extern "C" {
 #define BLE_PROV_PASS_MAX_LEN      64U
 #define BLE_PROV_URI_MAX_LEN       127U
 #define BLE_PROV_CLIENT_ID_MAX_LEN 63U
+#define BLE_PROV_MQTT_USER_MAX_LEN 64U
+#define BLE_PROV_MQTT_PASS_MAX_LEN 64U
 
 #define BLE_NOTIFY_MAX_PAYLOAD     240U
 #define BLE_NOTIFY_CRIT_QUEUE_CAP  8U
@@ -29,11 +31,15 @@ typedef enum {
 typedef struct {
     bool has_wifi;
     bool has_mqtt;
+    bool has_mqtt_username;
+    bool has_mqtt_password;
     bool force_save;
     char ssid[BLE_PROV_SSID_MAX_LEN + 1U];
     char pass[BLE_PROV_PASS_MAX_LEN + 1U];
     char mqtt_uri[BLE_PROV_URI_MAX_LEN + 1U];
     char mqtt_client_id[BLE_PROV_CLIENT_ID_MAX_LEN + 1U];
+    char mqtt_username[BLE_PROV_MQTT_USER_MAX_LEN + 1U];
+    char mqtt_password[BLE_PROV_MQTT_PASS_MAX_LEN + 1U];
 } ble_prov_req_t;
 
 typedef struct {

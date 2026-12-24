@@ -35,10 +35,11 @@ class CmdAuthVerifier:
 
     REPLAY_SLOTS = 16
 
-    def __init__(self, key: bytes | None, auth_required: bool, window_s: int = 300):
+    def __init__(self, key: bytes | None, auth_required: bool, window_s: int = 300, boot_id: int = 1):
         self.key = key if (key is not None and 16 <= len(key) <= 64) else None
         self.auth_required = auth_required
         self.window_s = window_s
+        self.boot_id = boot_id
         self.replay_ring: deque[str] = deque(maxlen=self.REPLAY_SLOTS)
 
     def verify(self, obj: dict, time_synced: bool, now_sec: int) -> tuple[bool, str | None]:
@@ -62,6 +63,14 @@ class CmdAuthVerifier:
             or not (1 <= len(nonce) <= 32)
         ):
             return False, "auth_missing"
+
+        boot = obj.get("boot")
+        if not time_synced:
+            if not isinstance(boot, int) or isinstance(boot, bool) or boot != self.boot_id:
+                return False, "auth_boot_mismatch"
+        elif boot is not None:
+            if not isinstance(boot, int) or isinstance(boot, bool) or boot != self.boot_id:
+                return False, "auth_boot_mismatch"
 
         if len(sig) != 64:
             return False, "auth_invalid_sig"
@@ -171,15 +180,27 @@ class TestCmdAuth(unittest.TestCase):
         self.assertEqual(err, "auth_expired")
 
     def test_sntp_unsynced_fallback_uses_monotonic_uptime_window(self):
-        v = CmdAuthVerifier(self.TEST_KEY, auth_required=True, window_s=300)
+        v = CmdAuthVerifier(self.TEST_KEY, auth_required=True, window_s=300, boot_id=7)
+        # Missing boot_id when unsynced is rejected
+        no_boot = sign_command(
+            {"cmd": "get_status", "ts": 45, "nonce": "uptime-0"},
+            self.TEST_KEY,
+        )
+        self.assertEqual(v.verify(no_boot, time_synced=False, now_sec=50), (False, "auth_boot_mismatch"))
+
+        # Matching boot_id passes
         cmd = sign_command(
-            {"cmd": "get_status", "ts": 45, "nonce": "uptime-1"},
+            {"cmd": "get_status", "boot": 7, "ts": 45, "nonce": "uptime-1"},
             self.TEST_KEY,
         )
         self.assertEqual(v.verify(cmd, time_synced=False, now_sec=50), (True, None))
 
+        # After reboot (boot_id=8), previous signed packet is permanently rejected
+        v_reboot = CmdAuthVerifier(self.TEST_KEY, auth_required=True, window_s=300, boot_id=8)
+        self.assertEqual(v_reboot.verify(cmd, time_synced=False, now_sec=50), (False, "auth_boot_mismatch"))
+
         stale = sign_command(
-            {"cmd": "get_status", "ts": 1732950000, "nonce": "epoch-while-unsynced"},
+            {"cmd": "get_status", "boot": 7, "ts": 1732950000, "nonce": "epoch-while-unsynced"},
             self.TEST_KEY,
         )
         self.assertEqual(v.verify(stale, time_synced=False, now_sec=50), (False, "auth_expired"))
@@ -244,6 +265,8 @@ def evaluate_cmd_policy(
         if cmd in ("net_reset", "ble_unpair_all"):
             if window_type != "physical":
                 return False, "PHYSICAL_WINDOW_REQUIRED"
+            if cmd == "net_reset" and prov_active:
+                return False, "prov_in_progress"
             return True, None
         if cmd == "ble_adv":
             en = cmd_obj.get("enable")
@@ -325,6 +348,16 @@ class TestBleCmdPolicy(unittest.TestCase):
                 evaluate_cmd_policy("mqtt", {"cmd": cmd}, prov_active=False),
                 (True, None),
             )
+
+    def test_ble_net_reset_blocked_during_active_provisioning(self):
+        self.assertEqual(
+            evaluate_cmd_policy("ble", {"cmd": "net_reset"}, window_type="physical", prov_active=True),
+            (False, "prov_in_progress"),
+        )
+        self.assertEqual(
+            evaluate_cmd_policy("ble", {"cmd": "net_reset"}, window_type="physical", prov_active=False),
+            (True, None),
+        )
 
 
 if __name__ == "__main__":

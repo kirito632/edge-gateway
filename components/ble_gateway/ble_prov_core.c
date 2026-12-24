@@ -188,6 +188,24 @@ static bool validate_client_id(const char *cid)
     return true;
 }
 
+static bool validate_mqtt_cred(const char *str, size_t max_len)
+{
+    if (!str) {
+        return false;
+    }
+    size_t len = strlen(str);
+    if (len > max_len) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)str[i];
+        if (c < 0x20U || c == 0x7FU) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool json_has_duplicate_keys(const cJSON *node)
 {
     if (!node) {
@@ -360,6 +378,26 @@ ble_prov_parse_err_t ble_prov_parse_json(const char *json, size_t len,
                     size_t clen = strlen(mf->valuestring);
                     memcpy(out_req->mqtt_client_id, mf->valuestring, clen);
                     out_req->mqtt_client_id[clen] = '\0';
+                } else if (strcmp(mf->string, "username") == 0) {
+                    if (!cJSON_IsString(mf) || !mf->valuestring ||
+                        !validate_mqtt_cred(mf->valuestring, BLE_PROV_MQTT_USER_MAX_LEN)) {
+                        res = BLE_PROV_PARSE_INVALID_FIELD;
+                        break;
+                    }
+                    size_t ulen = strlen(mf->valuestring);
+                    memcpy(out_req->mqtt_username, mf->valuestring, ulen);
+                    out_req->mqtt_username[ulen] = '\0';
+                    out_req->has_mqtt_username = true;
+                } else if (strcmp(mf->string, "password") == 0) {
+                    if (!cJSON_IsString(mf) || !mf->valuestring ||
+                        !validate_mqtt_cred(mf->valuestring, BLE_PROV_MQTT_PASS_MAX_LEN)) {
+                        res = BLE_PROV_PARSE_INVALID_FIELD;
+                        break;
+                    }
+                    size_t plen = strlen(mf->valuestring);
+                    memcpy(out_req->mqtt_password, mf->valuestring, plen);
+                    out_req->mqtt_password[plen] = '\0';
+                    out_req->has_mqtt_password = true;
                 } else {
                     res = BLE_PROV_PARSE_INVALID_FIELD;
                     break;

@@ -1,5 +1,6 @@
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "esp_log.h"
@@ -9,6 +10,9 @@
 #include "driver/gpio.h"
 #include "driver/uart.h"
 #include "sdkconfig.h"
+#if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH && CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF
+#include "esp_core_dump.h"
+#endif
 
 #include "ble_gateway.h"
 #include "modbus_rtu.h"
@@ -24,11 +28,9 @@
 
 static const char *TAG = "app_main";
 
-#define RELAY_SLAVE_ADDR      0x01
-#define RELAY_REG_ADDR        0x0010
-
-static esp_reset_reason_t s_reset_reason        = ESP_RST_UNKNOWN;
-static bool               s_coredump_part_found = false;
+static esp_reset_reason_t     s_reset_reason        = ESP_RST_UNKNOWN;
+static bool                   s_coredump_part_found = false;
+static cmd_coredump_summary_t s_coredump_summary    = {0};
 
 static const char *reset_reason_to_str(esp_reset_reason_t reason)
 {
@@ -71,6 +73,15 @@ static const char *get_reset_reason_str_cb(void)
 static bool is_coredump_part_found_cb(void)
 {
     return s_coredump_part_found;
+}
+
+static bool get_coredump_summary_cb(cmd_coredump_summary_t *out)
+{
+    if (!out) {
+        return false;
+    }
+    *out = s_coredump_summary;
+    return s_coredump_summary.valid;
 }
 
 static uint32_t get_ble_tx_stack_hwm_bytes_cb(void)
@@ -129,11 +140,38 @@ void app_main(void)
 
     const esp_partition_t *cd_part = esp_partition_find_first(
         ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, NULL);
+    memset(&s_coredump_summary, 0, sizeof(s_coredump_summary));
     if (cd_part) {
         s_coredump_part_found = true;
         ESP_LOGI(TAG, "Coredump partition ready: '%s' @ 0x%lx (%lu KB)",
                  cd_part->label, (unsigned long)cd_part->address,
                  (unsigned long)(cd_part->size / 1024U));
+#if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH && CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF
+        if (esp_core_dump_image_check() == ESP_OK) {
+            esp_core_dump_summary_t *sum = calloc(1, sizeof(*sum));
+            if (sum) {
+                if (esp_core_dump_get_summary(sum) == ESP_OK) {
+                    s_coredump_summary.valid = true;
+                    strncpy(s_coredump_summary.task, sum->exc_task,
+                            sizeof(s_coredump_summary.task) - 1U);
+                    s_coredump_summary.task[sizeof(s_coredump_summary.task) - 1U] = '\0';
+                    s_coredump_summary.pc    = sum->exc_pc;
+                    s_coredump_summary.cause = sum->ex_info.exc_cause;
+                    ESP_LOGW(TAG, "Flash coredump found: task='%s' pc=0x%08lx cause=%lu",
+                             s_coredump_summary.task,
+                             (unsigned long)s_coredump_summary.pc,
+                             (unsigned long)s_coredump_summary.cause);
+                    if (is_abnormal_reset_reason(s_reset_reason)) {
+                        edge_syslog_writef(GW_LOG_ERROR, "Crash %s pc=0x%08lx c=%lu",
+                                           s_coredump_summary.task,
+                                           (unsigned long)s_coredump_summary.pc,
+                                           (unsigned long)s_coredump_summary.cause);
+                    }
+                }
+                free(sum);
+            }
+        }
+#endif
     } else {
         s_coredump_part_found = false;
         ESP_LOGW(TAG, "Coredump partition not found (legacy partition table?) - flash coredump disabled");
@@ -158,7 +196,7 @@ void app_main(void)
     if (edge_config_load(&cfg) == ESP_OK) {
         initial_poll_ms = cfg.poll_interval_ms;
         if (cfg.relay_state) {
-            (void)modbus_write_single_register(RELAY_SLAVE_ADDR, RELAY_REG_ADDR, 1);
+            modbus_set_desired_relay_state(true);
         }
         edge_syslog_writef(GW_LOG_INFO, "CFG: %lums relay=%d",
                            (unsigned long)initial_poll_ms,
@@ -191,6 +229,7 @@ void app_main(void)
         .set_poll_interval_ms            = telemetry_service_set_poll_interval_ms,
         .get_reset_reason_str            = get_reset_reason_str_cb,
         .is_coredump_part_found          = is_coredump_part_found_cb,
+        .get_coredump_summary            = get_coredump_summary_cb,
         .get_sensor_stack_hwm_bytes      = telemetry_service_get_sensor_stack_hwm_bytes,
         .get_mqtt_live_stack_hwm_bytes   = telemetry_service_get_mqtt_live_stack_hwm_bytes,
         .get_mqtt_upload_stack_hwm_bytes = telemetry_service_get_mqtt_upload_stack_hwm_bytes,
@@ -217,6 +256,8 @@ void app_main(void)
     const char *wifi_pass = CONFIG_GATEWAY_WIFI_PASSWORD;
     const char *mqtt_uri  = CONFIG_GATEWAY_MQTT_URI;
     const char *mqtt_cid  = CONFIG_GATEWAY_MQTT_CLIENT_ID;
+    const char *mqtt_user = CONFIG_GATEWAY_MQTT_USERNAME;
+    const char *mqtt_pass = CONFIG_GATEWAY_MQTT_PASSWORD;
     gateway_net_config_t net_cfg;
     bool has_persisted_net_cfg = (edge_net_config_load(&net_cfg) == ESP_OK);
     if (has_persisted_net_cfg) {
@@ -229,8 +270,12 @@ void app_main(void)
             if (net_cfg.mqtt.client_id[0] != '\0') {
                 mqtt_cid = net_cfg.mqtt.client_id;
             }
+            /* Unconditionally override Kconfig MQTT credentials (including "") to prevent leaking defaults */
+            mqtt_user = net_cfg.mqtt.username;
+            mqtt_pass = net_cfg.mqtt.password;
         }
-        ESP_LOGI(TAG, "Using persisted gw_net config (SSID=%s, broker=%s)", wifi_ssid, mqtt_uri);
+        ESP_LOGI(TAG, "Using persisted gw_net config (SSID=%s, broker=%s, mqtt_auth=%s)",
+                 wifi_ssid, mqtt_uri, (mqtt_user[0] != '\0') ? "YES" : "NO");
     } else {
         ESP_LOGI(TAG, "No persisted gw_net config, using compile-time defaults (SSID=%s, broker=%s)",
                  wifi_ssid, mqtt_uri);
@@ -244,10 +289,12 @@ void app_main(void)
     strncpy(init_snap.pass, wifi_pass, sizeof(init_snap.pass) - 1U);
     strncpy(init_snap.mqtt_uri, mqtt_uri, sizeof(init_snap.mqtt_uri) - 1U);
     strncpy(init_snap.mqtt_client_id, mqtt_cid, sizeof(init_snap.mqtt_client_id) - 1U);
+    strncpy(init_snap.mqtt_username, mqtt_user, sizeof(init_snap.mqtt_username) - 1U);
+    strncpy(init_snap.mqtt_password, mqtt_pass, sizeof(init_snap.mqtt_password) - 1U);
     ESP_ERROR_CHECK(prov_worker_init(&init_snap));
     memset(&init_snap, 0, sizeof(init_snap));
 
-    ESP_ERROR_CHECK(net_mqtt_start(wifi_ssid, wifi_pass, mqtt_uri, mqtt_cid));
+    ESP_ERROR_CHECK(net_mqtt_start_ex(wifi_ssid, wifi_pass, mqtt_uri, mqtt_cid, mqtt_user, mqtt_pass));
     memset(&net_cfg, 0, sizeof(net_cfg));
 
 #if CONFIG_GATEWAY_UI_ENABLE

@@ -15,29 +15,34 @@ flowchart LR
 
     subgraph IPC["FreeRTOS 队列解耦"]
         QL["s_live_queue\n(深度 1 覆写)"]
-        QH["s_history_queue\n(深度 16 FIFO)"]
-        QC["s_cmd_queue\n(深度 4 / 384B)"]
+        QH["s_history_queue\n(深度 64 FIFO)"]
+        QC["s_cmd_queue\n(深度 16 / 513B)"]
+        QP["s_prov_queue\n(深度 4 配网事务)"]
         QLog["s_log_queue\n(深度 32 异步日志)"]
     end
 
-    subgraph Core0["Core 0 (网络、存储与升级)"]
+    subgraph Core0["Core 0 (网络、控制面、BLE、存储与升级)"]
         ML["mqtt_live_task\n(QoS0 非阻塞直发)"]
-        MU["mqtt_upload_task\n(QoS1 补传 / 指令鉴权分发 / OTA自检)"]
+        MU["mqtt_upload_task\n(QoS1 补传 / OTA自检 / UI跃迁推送)"]
+        CMD["cmd_task (优先级 5)\n(MQTT/BLE 双入口鉴权与分发)"]
+        PROV["prov_worker\n(两阶段试连配网与上行闸门)"]
+        BLE["ble_gateway (ble_tx)\n(NimBLE LE SC-Only / 双 GATT 服务)"]
         SL["syslog_wr\n(低优先级批量落盘)"]
         OTA["edge_ota_task\n(按需异步下载升级)"]
     end
 
     subgraph Storage["8MB NOR Flash 分区"]
-        Cache["cache (1MB)\n环形缓存 v3/v2"]
-        Syslog["syslog (1MB)\n异步环形日志 v2"]
-        NVS["nvs (24KB)\ngw_cfg / gw_sys / gw_sec"]
-        OTAPart["ota_0 / ota_1 (各 2.5MB)\n双槽回滚 + coredump"]
+        Cache["cache (1MB)\n环形缓存 v3/v2 (s_cache_mutex)"]
+        Syslog["syslog (1MB)\n异步环形日志 v2 (s_syslog_mutex)"]
+        NVS["nvs (24KB)\ngw_cfg / gw_net / gw_sys / gw_sec + BLE绑定"]
+        OTAPart["ota_0 / ota_1 (各 2.5MB)\n双槽回滚 + coredump (64KB)"]
     end
 
     subgraph Ext["外部设备与云端"]
         RS485["RS485 Modbus 从站\n或 SIMULATE_SENSOR"]
         LCD["ILI9341 2.8 寸 SPI 屏\n+ 4 颗物理按键"]
         Broker["MQTT / MQTTS Broker\n与 HTTP/HTTPS OTA Server"]
+        Phone["BLE 手机端\n(配网 / 状态 / 运维)"]
     end
 
     RS485 <--> SP
@@ -45,21 +50,27 @@ flowchart LR
     SP --> QL --> ML --> Broker
     SP --> QH --> MU
     MU <--> Cache
-    MU <--> NVS
-    Broker --> QC --> MU
-    MU --> OTA --> OTAPart
+    CMD <--> NVS
+    PROV <--> NVS
+    Broker --> QC --> CMD
+    Phone <--> BLE
+    BLE --> QC
+    BLE --> QP --> PROV
+    CMD --> OTA --> OTAPart
     Broker <--> MU
+    Broker <--> CMD
     SP -.-> QLog
     MU -.-> QLog
+    CMD -.-> QLog
     UI -.-> QLog
     QLog --> SL --> Syslog
     Syslog -.-> UI
 ```
 
 核心设计不变量：
-- **双核分工与看门狗安全**：Core 1 负责传感器轮询与 LVGL 界面刷新；Core 0 负责 MQTT 双通道传输、离线补传、异步日志落盘与 OTA。阻塞等待按 `<= 500ms` 分片并定时喂硬件任务看门狗（TWDT `20s`）。
-- **双通道遥测与断网续传**：每次采样生成同源 `(boot_id, seq)` 与传感器质量掩码；实时流经 QoS0 非阻塞直发，历史/断网数据写入 `cache` 分区并在联网后经同步 QoS1 补传，**仅在收到 Broker PUBACK 后**执行 NOR Flash `1 -> 0` 位清零逻辑删除。
-- **双分区防变砖 OTA**：新固件首次启动处于 `PENDING_VERIFY` 状态，须在超时窗口（默认 `60s`）内完成核心任务心跳、Wi-Fi、MQTT 连接与 Broker ACK 自检，否则自动回滚至上一有效分区。
+- **双核分工与看门狗安全**：Core 1 负责传感器轮询与 LVGL 界面刷新（含 `ui_ctrl` 接入 TWDT）；Core 0 负责 MQTT 双通道传输、独立高优先级 `cmd_task`、配网事务 `prov_worker`、BLE `ble_tx`、异步日志落盘与 OTA。阻塞等待按 `<= 500ms` 分片并定时喂硬件任务看门狗（TWDT `20s`）。
+- **双通道遥测与断网续传**：每次采样生成同源 `(boot_id, seq)` 与传感器质量掩码（在线且 SNTP 已对时时可选附带 `"epoch"`）；实时流经 QoS0 非阻塞直发，历史/断网数据写入 `cache` 分区并在联网后经同步 QoS1 补传，**仅在收到 Broker PUBACK 后**执行 NOR Flash `1 -> 0` 位清零逻辑删除。
+- **双分区防变砖 OTA 与安全边界**：新固件首次启动处于 `PENDING_VERIFY` 状态，须在超时窗口（默认 `60s`）内完成核心任务心跳、Wi-Fi、MQTT 连接与 Broker ACK 自检，否则自动回滚至上一有效分区。私有 MQTT Broker 支持可选 `CONFIG_GATEWAY_MQTT_USERNAME` / `CONFIG_GATEWAY_MQTT_PASSWORD` 与 `"gw_net"` v2（兼容 v1）动态配网；下行指令鉴权拒绝全树重复键，且 SNTP 未对时时强制签名绑定持久化 `boot_id` 防跨重启重放。
 
 ### 2. 目录结构与模块职责
 
@@ -213,7 +224,7 @@ python -m unittest discover -s tests -v
 
 | `cmd` | 示例载荷 | 说明 |
 |---|---|---|
-| `get_status` | `{"req_id":"1","cmd":"get_status"}` | 查询固件版本、分区/OTA 状态、缓存计数、总堆与内部 SRAM/DMA/PSRAM 诊断、BLE/配网态、复位原因与各任务栈水位 |
+| `get_status` | `{"req_id":"1","cmd":"get_status"}` | 查询固件版本、分区/OTA 状态、缓存计数、总堆与内部 SRAM/DMA/PSRAM 诊断、BLE/配网态、复位原因、`coredump_valid`/`last_crash` 崩溃摘要与各任务栈水位 |
 | `set_interval` | `{"req_id":"2","cmd":"set_interval","value":2000}` | 动态修改采样周期（ms）并持久化至 NVS |
 | `set_relay` | `{"req_id":"3","cmd":"set_relay","state":1}` | 通过 Modbus 写入继电器状态 (`0`/`1`) 并持久化至 NVS |
 | `factory_reset` | `{"req_id":"4","cmd":"factory_reset"}` | 恢复 NVS `"gw_cfg"` 业务参数默认值（保留 `"gw_net"`、NimBLE 绑定、`boot_id` 与 `"gw_sec"`） |

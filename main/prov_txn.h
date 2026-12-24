@@ -85,6 +85,8 @@ typedef struct {
     char pass[BLE_PROV_PASS_MAX_LEN + 1U];
     char mqtt_uri[BLE_PROV_URI_MAX_LEN + 1U];
     char mqtt_client_id[BLE_PROV_CLIENT_ID_MAX_LEN + 1U];
+    char mqtt_username[BLE_PROV_MQTT_USER_MAX_LEN + 1U];
+    char mqtt_password[BLE_PROV_MQTT_PASS_MAX_LEN + 1U];
 } prov_net_snapshot_t;
 
 typedef struct {

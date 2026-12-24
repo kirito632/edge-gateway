@@ -16,6 +16,13 @@ esp_err_t net_mqtt_start(const char *ssid, const char *password,
                          const char *broker_uri, const char *client_id);
 
 /**
+ * @brief Extended startup supporting optional private MQTT broker username/password.
+ */
+esp_err_t net_mqtt_start_ex(const char *ssid, const char *password,
+                            const char *broker_uri, const char *client_id,
+                            const char *mqtt_username, const char *mqtt_password);
+
+/**
  * @brief Return true if Wi-Fi has obtained an IPv4 address.
  */
 bool net_mqtt_is_wifi_connected(void);
@@ -140,6 +147,14 @@ bool net_mqtt_is_uplink_gate_open(void);
 esp_err_t net_mqtt_reconfigure(const char *ssid, const char *password,
                                const char *broker_uri, const char *client_id,
                                uint32_t tx_id);
+
+/**
+ * @brief Extended switchover handshake supporting optional MQTT broker username/password.
+ */
+esp_err_t net_mqtt_reconfigure_ex(const char *ssid, const char *password,
+                                  const char *broker_uri, const char *client_id,
+                                  const char *mqtt_username, const char *mqtt_password,
+                                  uint32_t tx_id);
 
 /**
  * @brief Read the current raw Wi-Fi/MQTT link diagnostics snapshot.

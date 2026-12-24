@@ -114,6 +114,8 @@ static esp_err_t save_snapshot_to_nvs(const prov_net_snapshot_t *snap)
     strncpy(net_cfg.wifi_pass, snap->pass, sizeof(net_cfg.wifi_pass) - 1U);
     strncpy(net_cfg.mqtt.uri, snap->mqtt_uri, sizeof(net_cfg.mqtt.uri) - 1U);
     strncpy(net_cfg.mqtt.client_id, snap->mqtt_client_id, sizeof(net_cfg.mqtt.client_id) - 1U);
+    strncpy(net_cfg.mqtt.username, snap->mqtt_username, sizeof(net_cfg.mqtt.username) - 1U);
+    strncpy(net_cfg.mqtt.password, snap->mqtt_password, sizeof(net_cfg.mqtt.password) - 1U);
 
     esp_err_t err = edge_net_config_save(&net_cfg);
     memset(&net_cfg, 0, sizeof(net_cfg));
@@ -135,13 +137,25 @@ static void run_recovery_loop(uint16_t conn_handle, uint32_t conn_gen)
              (unsigned long)s_txn.tx_id);
     edge_syslog_write(GW_LOG_WARN, "PROV rollback -> recovering");
 
-    (void)net_mqtt_reconfigure(s_txn.old_cfg.ssid,
-                               s_txn.old_cfg.pass,
-                               s_txn.old_cfg.mqtt_uri,
-                               s_txn.old_cfg.mqtt_client_id,
-                               s_txn.tx_id);
+    (void)net_mqtt_reconfigure_ex(s_txn.old_cfg.ssid,
+                                  s_txn.old_cfg.pass,
+                                  s_txn.old_cfg.mqtt_uri,
+                                  s_txn.old_cfg.mqtt_client_id,
+                                  s_txn.old_cfg.mqtt_username,
+                                  s_txn.old_cfg.mqtt_password,
+                                  s_txn.tx_id);
 
     while (s_txn.state == PROV_STATE_RECOVERING) {
+        if (net_mqtt_is_sim_offline()) {
+            /* RAM Wi-Fi/MQTT config was already restored to old_cfg above; exit fast without 20s wait */
+            s_txn.state                = PROV_STATE_IDLE;
+            s_txn.last_result          = PROV_RESULT_FAILED;
+            s_txn.last_err             = s_txn.fail_err;
+            s_txn.last_recovered       = false;
+            s_txn.has_recovery_outcome = true;
+            sync_atomic_state();
+            break;
+        }
         esp_task_wdt_reset();
         vTaskDelay(pdMS_TO_TICKS(PROV_POLL_SLICE_MS));
         esp_task_wdt_reset();
@@ -200,11 +214,13 @@ static void handle_prov_submit(const prov_event_t *ev)
         sync_atomic_state();
         if (serr == ESP_OK) {
             s_active_cfg = s_txn.target_cfg;
-            (void)net_mqtt_reconfigure(s_active_cfg.ssid,
-                                       s_active_cfg.pass,
-                                       s_active_cfg.mqtt_uri,
-                                       s_active_cfg.mqtt_client_id,
-                                       s_txn.tx_id);
+            (void)net_mqtt_reconfigure_ex(s_active_cfg.ssid,
+                                          s_active_cfg.pass,
+                                          s_active_cfg.mqtt_uri,
+                                          s_active_cfg.mqtt_client_id,
+                                          s_active_cfg.mqtt_username,
+                                          s_active_cfg.mqtt_password,
+                                          s_txn.tx_id);
             net_mqtt_set_uplink_gate(true);
             edge_syslog_write(GW_LOG_WARN, "PROV force_save applied");
         } else {
@@ -223,11 +239,13 @@ static void handle_prov_submit(const prov_event_t *ev)
     /* Close uplink gate so offline Flash cache is never acked/leaked to unverified broker */
     net_mqtt_set_uplink_gate(false);
 
-    esp_err_t rerr = net_mqtt_reconfigure(s_txn.target_cfg.ssid,
-                                          s_txn.target_cfg.pass,
-                                          s_txn.target_cfg.mqtt_uri,
-                                          s_txn.target_cfg.mqtt_client_id,
-                                          s_txn.tx_id);
+    esp_err_t rerr = net_mqtt_reconfigure_ex(s_txn.target_cfg.ssid,
+                                             s_txn.target_cfg.pass,
+                                             s_txn.target_cfg.mqtt_uri,
+                                             s_txn.target_cfg.mqtt_client_id,
+                                             s_txn.target_cfg.mqtt_username,
+                                             s_txn.target_cfg.mqtt_password,
+                                             s_txn.tx_id);
     if (rerr != ESP_OK) {
         ESP_LOGW(TAG, "net_mqtt_reconfigure returned %s, rolling back", esp_err_to_name(rerr));
         s_txn.fail_err = PROV_ERR_WIFI_CONNECT_TIMEOUT;
@@ -239,6 +257,14 @@ static void handle_prov_submit(const prov_event_t *ev)
 
     prov_action_t act = PROV_ACTION_NONE;
     while (s_txn.state == PROV_STATE_TRIAL_CONNECTING) {
+        if (net_mqtt_is_sim_offline()) {
+            ESP_LOGW(TAG, "Simulated offline enabled during trial; rolling back RAM config");
+            s_txn.fail_err = PROV_ERR_SIM_OFFLINE;
+            s_txn.state    = PROV_STATE_ROLLBACK;
+            sync_atomic_state();
+            act = PROV_ACTION_START_ROLLBACK;
+            break;
+        }
         esp_task_wdt_reset();
         vTaskDelay(pdMS_TO_TICKS(PROV_POLL_SLICE_MS));
         esp_task_wdt_reset();
@@ -311,15 +337,21 @@ static void handle_net_reset(void)
     strncpy(s_active_cfg.mqtt_uri, CONFIG_GATEWAY_MQTT_URI, sizeof(s_active_cfg.mqtt_uri) - 1U);
     strncpy(s_active_cfg.mqtt_client_id, CONFIG_GATEWAY_MQTT_CLIENT_ID,
             sizeof(s_active_cfg.mqtt_client_id) - 1U);
+    strncpy(s_active_cfg.mqtt_username, CONFIG_GATEWAY_MQTT_USERNAME,
+            sizeof(s_active_cfg.mqtt_username) - 1U);
+    strncpy(s_active_cfg.mqtt_password, CONFIG_GATEWAY_MQTT_PASSWORD,
+            sizeof(s_active_cfg.mqtt_password) - 1U);
 
     uint32_t tx_id = (uint32_t)atomic_fetch_add(&s_reset_tx_seq, 1U);
     ESP_LOGW(TAG, "net_reset: erased gw_net, reconfiguring to defaults (tx_id=%lu)",
              (unsigned long)tx_id);
-    (void)net_mqtt_reconfigure(s_active_cfg.ssid,
-                               s_active_cfg.pass,
-                               s_active_cfg.mqtt_uri,
-                               s_active_cfg.mqtt_client_id,
-                               tx_id);
+    (void)net_mqtt_reconfigure_ex(s_active_cfg.ssid,
+                                  s_active_cfg.pass,
+                                  s_active_cfg.mqtt_uri,
+                                  s_active_cfg.mqtt_client_id,
+                                  s_active_cfg.mqtt_username,
+                                  s_active_cfg.mqtt_password,
+                                  tx_id);
 }
 
 static void prov_worker_task(void *arg)
