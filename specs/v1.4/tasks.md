@@ -1,6 +1,6 @@
 # Implementation Plan: esp32-s3-edge-gateway v1.4 (NimBLE Secure Provisioning, GATT Telemetry/Ops & Coexistence Audit)
 
-> **Status**: `Active`
+> **Status**: `Completed (Frozen)`
 > **Design & Architecture Notes**: [design.md](design.md)
 > **Predecessor**: [../v1.3/tasks.md](../v1.3/tasks.md)
 
