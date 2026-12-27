@@ -1,6 +1,7 @@
 #include "cmd_auth.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -252,7 +253,10 @@ bool cmd_auth_verify(const cJSON *root, bool time_synced, int64_t now_sec, const
     uint32_t cur_boot_id = edge_storage_get_boot_id();
     const cJSON *boot_item = cJSON_GetObjectItemCaseSensitive(root, "boot");
     if (!time_synced) {
-        if (!cJSON_IsNumber(boot_item) || boot_item->valuedouble < 1.0 ||
+        if (!cJSON_IsNumber(boot_item) ||
+            !isfinite(boot_item->valuedouble) ||
+            boot_item->valuedouble < 1.0 ||
+            boot_item->valuedouble > (double)UINT32_MAX ||
             (double)(uint32_t)boot_item->valuedouble != boot_item->valuedouble ||
             (uint32_t)boot_item->valuedouble != cur_boot_id) {
             ESP_LOGW(TAG, "CMD auth rejected: boot_id mismatch while SNTP unsynced");
@@ -260,7 +264,10 @@ bool cmd_auth_verify(const cJSON *root, bool time_synced, int64_t now_sec, const
             return false;
         }
     } else if (boot_item != NULL) {
-        if (!cJSON_IsNumber(boot_item) || boot_item->valuedouble < 1.0 ||
+        if (!cJSON_IsNumber(boot_item) ||
+            !isfinite(boot_item->valuedouble) ||
+            boot_item->valuedouble < 1.0 ||
+            boot_item->valuedouble > (double)UINT32_MAX ||
             (double)(uint32_t)boot_item->valuedouble != boot_item->valuedouble ||
             (uint32_t)boot_item->valuedouble != cur_boot_id) {
             ESP_LOGW(TAG, "CMD auth rejected: optional boot_id mismatch");
@@ -275,12 +282,20 @@ bool cmd_auth_verify(const cJSON *root, bool time_synced, int64_t now_sec, const
         return false;
     }
 
+    /* Validate finite range before float->int64 conversion to prevent C11 UB / signed overflow */
+    if (!isfinite(ts_item->valuedouble) ||
+        ts_item->valuedouble < 0.0 ||
+        ts_item->valuedouble > 1e12) {
+        ESP_LOGW(TAG, "CMD auth rejected: timestamp out of representable range");
+        if (err_out) *err_out = "auth_expired";
+        return false;
+    }
     int64_t cmd_ts = (int64_t)ts_item->valuedouble;
     int64_t skew   = now_sec - cmd_ts;
     if (skew < 0) {
         skew = -skew;
     }
-    if (cmd_ts < 0 || skew > (int64_t)CONFIG_GATEWAY_CMD_AUTH_WINDOW_S) {
+    if (skew > (int64_t)CONFIG_GATEWAY_CMD_AUTH_WINDOW_S) {
         ESP_LOGW(TAG, "CMD auth rejected: timestamp outside %ds window (synced=%d)",
                  CONFIG_GATEWAY_CMD_AUTH_WINDOW_S, time_synced ? 1 : 0);
         if (err_out) *err_out = "auth_expired";

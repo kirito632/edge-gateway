@@ -15,6 +15,24 @@ import re
 import unittest
 
 
+def parse_json_reject_duplicate_keys(raw_json: str) -> dict | None:
+    """Parse JSON string rejecting duplicate keys anywhere in the object tree (mirrors cmd_auth.c)."""
+
+    def _no_dup_pairs(pairs: list[tuple[str, object]]) -> dict:
+        out: dict = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate key: {k}")
+            out[k] = v
+        return out
+
+    try:
+        parsed = json.loads(raw_json, object_pairs_hook=_no_dup_pairs)
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def canonical_cmd_json(cmd_obj: dict) -> str:
     """Build canonical sorted-key compact JSON excluding 'sig' (matches cmd_auth.c)."""
     filtered = {k: v for k, v in cmd_obj.items() if k != "sig"}
@@ -41,6 +59,13 @@ class CmdAuthVerifier:
         self.window_s = window_s
         self.boot_id = boot_id
         self.replay_ring: deque[str] = deque(maxlen=self.REPLAY_SLOTS)
+
+    def verify_raw(self, raw_json: str, time_synced: bool, now_sec: int) -> tuple[bool, str | None]:
+        """Parse raw JSON rejecting duplicate keys before DEV_BYPASS or sig extraction."""
+        obj = parse_json_reject_duplicate_keys(raw_json)
+        if obj is None:
+            return False, "invalid_json"
+        return self.verify(obj, time_synced=time_synced, now_sec=now_sec)
 
     def verify(self, obj: dict, time_synced: bool, now_sec: int) -> tuple[bool, str | None]:
         if not isinstance(obj, dict):
@@ -223,6 +248,36 @@ class TestCmdAuth(unittest.TestCase):
             v_strict.verify({"cmd": "reboot"}, True, 1732950000),
             (False, "auth_missing"),
         )
+
+    def test_duplicate_json_keys_rejected_in_strict_and_dev_mode(self):
+        v_strict = CmdAuthVerifier(self.TEST_KEY, auth_required=True)
+        v_dev = CmdAuthVerifier(self.TEST_KEY, auth_required=False)
+
+        valid = sign_command(
+            {"cmd": "get_status", "ts": 1732950000, "nonce": "dup-k1"},
+            self.TEST_KEY,
+        )
+        sig = valid["sig"]
+
+        # Duplicate "sig" key (matches v1.5 Task 2.3)
+        dup_sig = (
+            f'{{"cmd":"get_status","ts":1732950000,"nonce":"dup-k1",'
+            f'"sig":"{sig}","sig":"{"00" * 32}"}}'
+        )
+        self.assertEqual(v_strict.verify_raw(dup_sig, True, 1732950000), (False, "invalid_json"))
+        self.assertEqual(v_dev.verify_raw(dup_sig, True, 1732950000), (False, "invalid_json"))
+
+        # Duplicate "cmd" key rejected even in DEV_BYPASS without "sig"
+        dup_cmd = '{"cmd":"get_status","cmd":"reboot"}'
+        self.assertEqual(v_dev.verify_raw(dup_cmd, True, 1732950000), (False, "invalid_json"))
+
+        # Nested duplicate key rejected
+        dup_nested = '{"cmd":"get_status","meta":{"a":1,"a":2}}'
+        self.assertEqual(v_dev.verify_raw(dup_nested, True, 1732950000), (False, "invalid_json"))
+
+        # Clean raw JSON passes
+        clean_raw = json.dumps(valid, separators=(",", ":"))
+        self.assertEqual(v_strict.verify_raw(clean_raw, True, 1732950000), (True, None))
 
 
 class TestOtaSemverAntiDowngrade(unittest.TestCase):

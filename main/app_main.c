@@ -65,6 +65,16 @@ static bool is_abnormal_reset_reason(esp_reset_reason_t reason)
            reason == ESP_RST_CPU_LOCKUP;
 }
 
+/* Only reset reasons that actually write a fresh coredump to Flash (excludes brownout/pwr_glitch) */
+static bool is_crash_reset_reason(esp_reset_reason_t reason)
+{
+    return reason == ESP_RST_PANIC ||
+           reason == ESP_RST_INT_WDT ||
+           reason == ESP_RST_TASK_WDT ||
+           reason == ESP_RST_WDT ||
+           reason == ESP_RST_CPU_LOCKUP;
+}
+
 static const char *get_reset_reason_str_cb(void)
 {
     return reset_reason_to_str(s_reset_reason);
@@ -161,7 +171,7 @@ void app_main(void)
                              s_coredump_summary.task,
                              (unsigned long)s_coredump_summary.pc,
                              (unsigned long)s_coredump_summary.cause);
-                    if (is_abnormal_reset_reason(s_reset_reason)) {
+                    if (is_crash_reset_reason(s_reset_reason)) {
                         edge_syslog_writef(GW_LOG_ERROR, "Crash %s pc=0x%08lx c=%lu",
                                            s_coredump_summary.task,
                                            (unsigned long)s_coredump_summary.pc,

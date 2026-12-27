@@ -194,9 +194,20 @@ void gateway_ui_clear_passkey(void)
 void gateway_ui_update_state(const gateway_ui_state_t *state)
 {
     if (!state || !s_state_mutex) return;
+    bool urgent_change = false;
     xSemaphoreTake(s_state_mutex, portMAX_DELAY);
+    if (s_state.ble_window != state->ble_window ||
+        s_state.ble_connected != state->ble_connected ||
+        s_state.prov_active != state->prov_active ||
+        s_state.sim_offline != state->sim_offline ||
+        s_state.mqtt_connected != state->mqtt_connected) {
+        urgent_change = true;
+    }
     s_state = *state;
     xSemaphoreGive(s_state_mutex);
+    if (urgent_change) {
+        ui_post_btn_event(BTN_BIT_STATE_UPDATE);
+    }
 }
 
 uint32_t gateway_ui_get_ctrl_stack_hwm_bytes(void)
@@ -396,8 +407,9 @@ static void ui_ctrl_task(void *arg)
             enter_screen_sleep();
         }
 
-        /* 6. Periodic Dirty-Checked UI Data Refresh (every 500ms while awake) */
-        if (!s_screen_sleeping && (now_us - last_refresh_us) >= 500000LL) {
+        /* 6. Immediate or Periodic Dirty-Checked UI Data Refresh (every 500ms while awake) */
+        if (!s_screen_sleeping &&
+            ((notify_bits & BTN_BIT_STATE_UPDATE) || (now_us - last_refresh_us) >= 500000LL)) {
             last_refresh_us = now_us;
             refresh_active_screen(100);
         }

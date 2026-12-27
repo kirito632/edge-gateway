@@ -1595,6 +1595,186 @@ static void test_v15_modbus_write_exception_and_backoff_relay_sync(void)
     ASSERT_TRUE(modbus_get_relay_state(), "v15_mb relay remains true");
 }
 
+static void test_v15_audit_p0_cache_drain_and_p1_auth_bounds(void)
+{
+    edge_telemetry_record_t batch[8];
+    size_t got = 0;
+
+    /* P0-1: Half-filled intermediate sector (dirty-slot jump) full drain with batch_size=8 */
+    shim_reset_all();
+    ASSERT_EQ_U32(edge_storage_init(), ESP_OK, "p0_1 init");
+    for (uint32_t i = 1; i <= 10U; i++) {
+        edge_telemetry_record_t rec = {
+            .boot_id = 1U, .seq = i, .timestamp_ms = i * 10U,
+            .temperature = 21.0f, .humidity = 45.0f, .light_lux = 200.0f,
+            .relay_state = false, .quality_mask = 0x07U,
+        };
+        ASSERT_EQ_U32(edge_cache_push_record(&rec), ESP_OK, "p0_1 push sec0");
+    }
+    uint8_t *cmem = shim_get_cache_mem();
+    cmem[10U * CACHE_V3_ENTRY_SIZE + 16U] = 0xAAU; /* half-written uncommitted slot 10 */
+    ASSERT_EQ_U32(edge_storage_init(), ESP_OK, "p0_1 reboot 1");
+    for (uint32_t i = 11U; i <= 15U; i++) {
+        edge_telemetry_record_t rec = {
+            .boot_id = 1U, .seq = i, .timestamp_ms = i * 10U,
+            .temperature = 21.0f, .humidity = 45.0f, .light_lux = 200.0f,
+            .relay_state = false, .quality_mask = 0x07U,
+        };
+        ASSERT_EQ_U32(edge_cache_push_record(&rec), ESP_OK, "p0_1 push sec1");
+    }
+    ASSERT_EQ_U32(edge_storage_init(), ESP_OK, "p0_1 reboot 2");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 15U, "p0_1 pending=15 before drain");
+
+    uint32_t drained_seqs[16] = {0};
+    uint32_t drained_total = 0;
+    while (edge_cache_pending_count() > 0U) {
+        esp_err_t perr = edge_cache_peek_batch(batch, 8U, &got);
+        ASSERT_EQ_ERR(perr, ESP_OK, "p0_1 peek_batch must not return NOT_FOUND early");
+        if (perr != ESP_OK) {
+            break;
+        }
+        for (size_t k = 0; k < got && drained_total < 16U; k++) {
+            drained_seqs[drained_total++] = batch[k].seq;
+        }
+        ASSERT_EQ_ERR(edge_cache_ack_n(got), ESP_OK, "p0_1 ack_n");
+    }
+    ASSERT_EQ_U32(drained_total, 15U, "p0_1 all 15 records drained across half-filled sector");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 0U, "p0_1 pending=0 after full drain");
+    for (uint32_t i = 0; i < 15U; i++) {
+        ASSERT_EQ_U32(drained_seqs[i], i + 1U, "p0_1 FIFO seq order preserved");
+    }
+
+    /* P0-2: Pre-existing corrupt VALID slots (both pos>0 in sec0 and pos==0 in sec1)
+     * must NOT double-decrement pending_cnt during drain after reboot. */
+    shim_reset_all();
+    ASSERT_EQ_U32(edge_storage_init(), ESP_OK, "p0_2 init");
+    for (uint32_t i = 1; i <= 133U; i++) {
+        edge_telemetry_record_t rec = {
+            .boot_id = 1U, .seq = i, .timestamp_ms = i * 10U,
+            .temperature = 22.0f, .humidity = 50.0f, .light_lux = 150.0f,
+            .relay_state = false, .quality_mask = 0x07U,
+        };
+        ASSERT_EQ_U32(edge_cache_push_record(&rec), ESP_OK, "p0_2 push");
+    }
+    cmem = shim_get_cache_mem();
+    /* Corrupt sec0 slot 5 (pos>0, seq=6) and sec1 slot 0 (pos==0, seq=129) */
+    cmem[5U * CACHE_V3_ENTRY_SIZE + 20U] ^= 0xFFU;
+    cmem[FLASH_SECTOR_SIZE + 20U]        ^= 0xFFU;
+    /* Also corrupt sec0 last slot (slot 127, seq=128) so sec0 is fine-scanned at boot */
+    cmem[127U * CACHE_V3_ENTRY_SIZE + 20U] ^= 0xFFU;
+
+    ASSERT_EQ_U32(edge_storage_init(), ESP_OK, "p0_2 reboot with 3 corrupt VALID slots");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 130U, "p0_2 exact pending=130");
+
+    uint32_t p02_drained = 0;
+    uint32_t p02_last_seq = 0;
+    while (edge_cache_pending_count() > 0U) {
+        esp_err_t perr = edge_cache_peek_batch(batch, 8U, &got);
+        ASSERT_EQ_ERR(perr, ESP_OK, "p0_2 peek_batch");
+        if (perr != ESP_OK) {
+            break;
+        }
+        for (size_t k = 0; k < got; k++) {
+            p02_last_seq = batch[k].seq;
+            p02_drained++;
+        }
+        ASSERT_EQ_ERR(edge_cache_ack_n(got), ESP_OK, "p0_2 ack_n");
+    }
+    ASSERT_EQ_U32(p02_drained, 130U, "p0_2 all 130 valid records drained without double-decrement");
+    ASSERT_EQ_U32(p02_last_seq, 133U, "p0_2 tail record seq=133 preserved");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 0U, "p0_2 pending=0");
+
+    /* P0-3: Cross-sector peek_batch must NOT invalidate sec1 slot 0 before sec0 tail PUBACK */
+    shim_reset_all();
+    ASSERT_EQ_U32(edge_storage_init(), ESP_OK, "p0_3 init");
+    for (uint32_t i = 1; i <= 133U; i++) {
+        edge_telemetry_record_t rec = {
+            .boot_id = 1U, .seq = i, .timestamp_ms = i * 10U,
+            .temperature = 23.0f, .humidity = 55.0f, .light_lux = 180.0f,
+            .relay_state = false, .quality_mask = 0x07U,
+        };
+        ASSERT_EQ_U32(edge_cache_push_record(&rec), ESP_OK, "p0_3 push");
+    }
+    /* Drain first 124 records of sec0 -> sec0 now has SENT head and 4 VALID tail slots (125..128) */
+    for (uint32_t d = 0; d < 124U; d += 4U) {
+        ASSERT_EQ_ERR(edge_cache_peek_batch(batch, 4U, &got), ESP_OK, "p0_3 drain head");
+        ASSERT_EQ_U32((uint32_t)got, 4U, "p0_3 drain 4");
+        ASSERT_EQ_ERR(edge_cache_ack_n(4U), ESP_OK, "p0_3 ack 4");
+    }
+    /* Corrupt sec1 slot 0 (seq=129) so it is VALID with bad CRC */
+    cmem = shim_get_cache_mem();
+    cmem[FLASH_SECTOR_SIZE + 20U] ^= 0xFFU;
+
+    /* peek_batch(8) reads sec0 slots 124..127 (4 records) and MUST stop before mutating sec1 slot 0 */
+    ASSERT_EQ_ERR(edge_cache_peek_batch(batch, 8U, &got), ESP_OK, "p0_3 peek across boundary");
+    ASSERT_EQ_U32((uint32_t)got, 4U, "p0_3 stopped at 4 records before corrupt sec1 slot 0");
+    uint32_t sec1_head_magic = 0;
+    memcpy(&sec1_head_magic, cmem + FLASH_SECTOR_SIZE, sizeof(sec1_head_magic));
+    ASSERT_EQ_U32(sec1_head_magic, CACHE_V3_MAGIC_VALID, "p0_3 sec1 slot 0 NOT prematurely marked SENT");
+
+    /* Simulate power-loss reboot BEFORE PUBACK: all 8 valid records (125..128 + 130..133) must survive! */
+    ASSERT_EQ_U32(edge_storage_init(), ESP_OK, "p0_3 reboot before PUBACK");
+    ASSERT_EQ_U32(edge_cache_pending_count(), 8U, "p0_3 all 8 unacked records survive reboot");
+
+    uint32_t p03_seqs[8] = {0};
+    uint32_t p03_cnt = 0;
+    while (edge_cache_pending_count() > 0U) {
+        esp_err_t perr = edge_cache_peek_batch(batch, 8U, &got);
+        ASSERT_EQ_ERR(perr, ESP_OK, "p0_3 drain after reboot");
+        if (perr != ESP_OK) {
+            break;
+        }
+        for (size_t k = 0; k < got && p03_cnt < 8U; k++) {
+            p03_seqs[p03_cnt++] = batch[k].seq;
+        }
+        ASSERT_EQ_ERR(edge_cache_ack_n(got), ESP_OK, "p0_3 ack after reboot");
+    }
+    ASSERT_EQ_U32(p03_cnt, 8U, "p0_3 drained all 8 surviving records");
+    ASSERT_EQ_U32(p03_seqs[0], 125U, "p0_3 first surviving is seq=125");
+    ASSERT_EQ_U32(p03_seqs[3], 128U, "p0_3 fourth surviving is seq=128");
+    ASSERT_EQ_U32(p03_seqs[4], 130U, "p0_3 fifth surviving is seq=130");
+    ASSERT_EQ_U32(p03_seqs[7], 133U, "p0_3 last surviving is seq=133");
+
+    /* P1-6: cmd_auth_verify() huge float boot/ts must be cleanly rejected without C11 UB */
+    shim_reset_all();
+    ASSERT_EQ_U32(edge_storage_init(), ESP_OK, "p1_6 init");
+    const char *key = "0123456789abcdef0123456789abcdef";
+    nvs_handle_t h = 0;
+    ASSERT_EQ_U32(nvs_open("gw_sec", NVS_READWRITE, &h), ESP_OK, "p1_6 open gw_sec");
+    ASSERT_EQ_U32(nvs_set_str(h, "cmd_hmac_key", key), ESP_OK, "p1_6 set key");
+    ASSERT_EQ_U32(nvs_commit(h), ESP_OK, "p1_6 commit");
+    nvs_close(h);
+    ASSERT_EQ_U32(cmd_auth_init(), ESP_OK, "p1_6 cmd_auth_init");
+
+    const char *err = NULL;
+    const char *huge_boot_json =
+        "{\"cmd\":\"reboot\",\"boot\":1e20,\"ts\":100,\"nonce\":\"hb1\","
+        "\"sig\":\"0000000000000000000000000000000000000000000000000000000000000000\"}";
+    cJSON *jb = cJSON_Parse(huge_boot_json);
+    ASSERT_TRUE(jb != NULL, "p1_6 parse huge boot");
+    ASSERT_TRUE(!cmd_auth_verify(jb, false, 100, &err), "p1_6 huge boot rejected");
+    ASSERT_TRUE(err && strcmp(err, "auth_boot_mismatch") == 0, "p1_6 huge boot err");
+    cJSON_Delete(jb);
+
+    const char *huge_ts_json =
+        "{\"cmd\":\"reboot\",\"ts\":1e30,\"nonce\":\"ht1\","
+        "\"sig\":\"0000000000000000000000000000000000000000000000000000000000000000\"}";
+    cJSON *jt = cJSON_Parse(huge_ts_json);
+    ASSERT_TRUE(jt != NULL, "p1_6 parse huge ts");
+    ASSERT_TRUE(!cmd_auth_verify(jt, true, 1732950000, &err), "p1_6 huge ts rejected");
+    ASSERT_TRUE(err && strcmp(err, "auth_expired") == 0, "p1_6 huge ts err");
+    cJSON_Delete(jt);
+
+    const char *neg_huge_ts_json =
+        "{\"cmd\":\"reboot\",\"ts\":-1e30,\"nonce\":\"ht2\","
+        "\"sig\":\"0000000000000000000000000000000000000000000000000000000000000000\"}";
+    cJSON *jnt = cJSON_Parse(neg_huge_ts_json);
+    ASSERT_TRUE(jnt != NULL, "p1_6 parse neg huge ts");
+    ASSERT_TRUE(!cmd_auth_verify(jnt, true, 1732950000, &err), "p1_6 neg huge ts rejected");
+    ASSERT_TRUE(err && strcmp(err, "auth_expired") == 0, "p1_6 neg huge ts err");
+    cJSON_Delete(jnt);
+}
+
 int main(void)
 {
     test_cache_basic_and_nor_bitclear();
@@ -1619,11 +1799,12 @@ int main(void)
     test_v15_cmd_auth_real_c_hmac_dup_keys_and_boot_id();
     test_v15_gw_net_v2_v1_compat_and_mqtt_cred_merge();
     test_v15_modbus_write_exception_and_backoff_relay_sync();
+    test_v15_audit_p0_cache_drain_and_p1_auth_bounds();
 
     if (s_failures != 0) {
         fprintf(stderr, "Host C suite failed with %d failure(s).\n", s_failures);
         return 1;
     }
-    printf("Host C suite: all 22 test groups PASSED.\n");
+    printf("Host C suite: all 23 test groups PASSED.\n");
     return 0;
 }

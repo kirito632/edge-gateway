@@ -37,6 +37,48 @@ static uint32_t         s_cache_last_scan_us    = 0;
 static uint32_t s_boot_id = 0;
 static bool     s_ota_pending_verify = false;
 
+/* Tracks sectors whose slot 0 was a corrupt VALID record skipped at boot without
+ * writing SENT (to preserve the single-SENT-head recovery invariant). Prevents
+ * double-decrementing s_cache_pending_cnt when runtime peek later invalidates it. */
+#define CACHE_MAX_TRACKED_SECTORS 512U
+static uint32_t s_boot_corrupt_head_bitmap[CACHE_MAX_TRACKED_SECTORS / 32U];
+
+static void boot_corrupt_head_clear_all(void)
+{
+    memset(s_boot_corrupt_head_bitmap, 0, sizeof(s_boot_corrupt_head_bitmap));
+}
+
+static void boot_corrupt_head_set(uint32_t sec_idx)
+{
+    if (sec_idx < CACHE_MAX_TRACKED_SECTORS) {
+        s_boot_corrupt_head_bitmap[sec_idx >> 5] |= (1U << (sec_idx & 31U));
+    }
+}
+
+static void boot_corrupt_head_clear(uint32_t sec_idx)
+{
+    if (sec_idx < CACHE_MAX_TRACKED_SECTORS) {
+        s_boot_corrupt_head_bitmap[sec_idx >> 5] &= ~(1U << (sec_idx & 31U));
+    }
+}
+
+static bool boot_corrupt_head_take(uint32_t off)
+{
+    if ((off % FLASH_SECTOR_SIZE) != 0U) {
+        return false;
+    }
+    uint32_t sec_idx = off / FLASH_SECTOR_SIZE;
+    if (sec_idx >= CACHE_MAX_TRACKED_SECTORS) {
+        return false;
+    }
+    uint32_t mask = (1U << (sec_idx & 31U));
+    bool was_set = (s_boot_corrupt_head_bitmap[sec_idx >> 5] & mask) != 0U;
+    s_boot_corrupt_head_bitmap[sec_idx >> 5] &= ~mask;
+    return was_set;
+}
+
+static void invalidate_corrupt_cache_slot(uint32_t slot_off, bool v3_mode);
+
 SemaphoreHandle_t edge_storage_get_cache_mutex(void)
 {
     return s_cache_mutex;
@@ -137,6 +179,15 @@ static void fine_scan_cache_sector(uint32_t sec_off,
                 crc_ok = (edge_cache_v3_crc(e3) == e3->crc32);
             }
             if (!crc_ok) {
+                if (pos > 0U) {
+                    /* Safe to mark non-head corrupt slots SENT at boot (zero erase, does not
+                     * alter slot 0 magic) so runtime peek skips them without double-decrement. */
+                    invalidate_corrupt_cache_slot(off, (magic == CACHE_V3_MAGIC_VALID));
+                } else {
+                    /* Do not flip slot 0 to SENT at boot (preserves single SENT-head invariant);
+                     * record in bitmap so runtime invalidation does not double-decrement pending. */
+                    boot_corrupt_head_set(sec_off / FLASH_SECTOR_SIZE);
+                }
                 continue;
             }
             if (magic == CACHE_MAGIC_VALID) {
@@ -157,6 +208,8 @@ static void scan_cache_partition(void)
     int64_t t_start = esp_timer_get_time();
     uint32_t scan_bytes = 0;
     uint32_t num_sectors = s_cache_part->size / FLASH_SECTOR_SIZE;
+
+    boot_corrupt_head_clear_all();
 
     uint32_t *sec_seq        = calloc(num_sectors, sizeof(uint32_t));
     uint32_t *sec_magic      = calloc(num_sectors, sizeof(uint32_t));
@@ -527,6 +580,7 @@ static esp_err_t prepare_cache_write_slot_locked(uint32_t slot_size, bool *out_w
         if (err != ESP_OK) {
             return err;
         }
+        boot_corrupt_head_clear(s_cache_write_off / FLASH_SECTOR_SIZE);
     }
     return ESP_OK;
 }
@@ -743,13 +797,20 @@ esp_err_t edge_cache_peek(char *out_json, size_t max_len, size_t *out_len)
             continue;
         }
 
-        if (entry.magic != CACHE_MAGIC_VALID || entry.data_len == 0 ||
-            entry.data_len >= sizeof(entry.payload)) {
-            if (entry.magic == CACHE_MAGIC_VALID) {
-                invalidate_corrupt_cache_slot(s_cache_read_off, false);
-            }
+        if (entry.magic != CACHE_MAGIC_VALID) {
+            /* Skip empty/uncommitted tail slots (e.g. after dirty-slot sector jump);
+             * they were never counted in s_cache_pending_cnt. */
             s_cache_read_off = (s_cache_read_off + CACHE_ENTRY_SIZE) % s_cache_part->size;
-            decrement_cache_pending_locked();
+            continue;
+        }
+
+        if (entry.data_len == 0 || entry.data_len >= sizeof(entry.payload)) {
+            bool was_uncounted = boot_corrupt_head_take(s_cache_read_off);
+            invalidate_corrupt_cache_slot(s_cache_read_off, false);
+            s_cache_read_off = (s_cache_read_off + CACHE_ENTRY_SIZE) % s_cache_part->size;
+            if (!was_uncounted) {
+                decrement_cache_pending_locked();
+            }
             xSemaphoreGive(s_cache_mutex);
             return ESP_ERR_INVALID_STATE;
         }
@@ -761,9 +822,12 @@ esp_err_t edge_cache_peek(char *out_json, size_t max_len, size_t *out_len)
 
         uint32_t calc_crc = esp_rom_crc32_le(0, (const uint8_t *)entry.payload, entry.data_len);
         if (calc_crc != entry.crc32) {
+            bool was_uncounted = boot_corrupt_head_take(s_cache_read_off);
             invalidate_corrupt_cache_slot(s_cache_read_off, false);
             s_cache_read_off = (s_cache_read_off + CACHE_ENTRY_SIZE) % s_cache_part->size;
-            decrement_cache_pending_locked();
+            if (!was_uncounted) {
+                decrement_cache_pending_locked();
+            }
             xSemaphoreGive(s_cache_mutex);
             return ESP_ERR_INVALID_CRC;
         }
@@ -842,16 +906,24 @@ esp_err_t edge_cache_peek_batch(edge_telemetry_record_t *out_recs, size_t max_co
         }
         if (entry.magic != CACHE_V3_MAGIC_VALID) {
             if (collected == 0) {
+                /* Skip empty/uncommitted tail slots without decrementing pending_cnt */
                 s_cache_read_off = (off + CACHE_V3_ENTRY_SIZE) % s_cache_part->size;
-                decrement_cache_pending_locked();
                 off = s_cache_read_off;
                 continue;
             }
             break;
         }
         if (edge_cache_v3_crc(&entry) != entry.crc32) {
+            if (collected > 0 && (off % FLASH_SECTOR_SIZE) == 0U) {
+                /* Never flip a subsequent sector's slot 0 to SENT ahead of unacked records
+                 * (prevents creating two SENT-head sectors before PUBACK). */
+                break;
+            }
+            bool was_uncounted = boot_corrupt_head_take(off);
             invalidate_corrupt_cache_slot(off, true);
-            decrement_cache_pending_locked();
+            if (!was_uncounted) {
+                decrement_cache_pending_locked();
+            }
             off = (off + CACHE_V3_ENTRY_SIZE) % s_cache_part->size;
             if (collected == 0) {
                 s_cache_read_off = off;
@@ -864,6 +936,9 @@ esp_err_t edge_cache_peek_batch(edge_telemetry_record_t *out_recs, size_t max_co
         off = (off + CACHE_V3_ENTRY_SIZE) % s_cache_part->size;
     }
 
+    if (collected == 0) {
+        atomic_store_explicit(&s_cache_pending_cnt, 0U, memory_order_release);
+    }
     *out_count = collected;
     xSemaphoreGive(s_cache_mutex);
     return (collected > 0) ? ESP_OK : ESP_ERR_NOT_FOUND;
@@ -905,8 +980,8 @@ esp_err_t edge_cache_ack_n(size_t count)
             continue;
         }
         if (magic != valid_val) {
+            /* Skip empty/uncommitted slots without decrementing pending_cnt */
             s_cache_read_off = (s_cache_read_off + slot_sz) % s_cache_part->size;
-            decrement_cache_pending_locked();
             continue;
         }
 

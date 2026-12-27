@@ -8,6 +8,7 @@
 #include "freertos/task.h"
 #include "sdkconfig.h"
 #include <math.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #ifndef CONFIG_GATEWAY_RS485_DE_PIN
@@ -21,8 +22,8 @@
 
 static const char *TAG = "modbus_rtu";
 static int s_uart_num = UART_NUM_1;
-static volatile bool s_relay_desired = false;
-static volatile bool s_relay_synced  = true;
+static _Atomic bool s_relay_desired = false;
+static _Atomic bool s_relay_synced  = true;
 static SemaphoreHandle_t s_bus_mutex = NULL;
 
 /* Precomputed Modbus CRC-16 (polynomial 0x8005, reflected 0xA001) lookup tables */
@@ -113,8 +114,8 @@ uint16_t modbus_crc16(const uint8_t *data, size_t len)
 esp_err_t modbus_rtu_init(int uart_num, int tx_pin, int rx_pin, int baud_rate)
 {
     s_uart_num      = uart_num;
-    s_relay_desired = false;
-    s_relay_synced  = true;
+    atomic_store_explicit(&s_relay_desired, false, memory_order_release);
+    atomic_store_explicit(&s_relay_synced, true, memory_order_release);
     for (size_t i = 0; i < MODBUS_DEV_COUNT; i++) {
         s_dev_list[i].err_cnt = 0;
         s_dev_list[i].online  = false;
@@ -251,7 +252,9 @@ unlock:
     return err;
 }
 
-esp_err_t modbus_write_single_register(uint8_t addr, uint16_t reg_addr, uint16_t value)
+#if !defined(CONFIG_GATEWAY_SIMULATE_SENSOR) && !defined(SIMULATE_SENSOR)
+/* Caller MUST hold s_bus_mutex (when non-NULL). */
+static esp_err_t modbus_write_single_register_locked(uint8_t addr, uint16_t reg_addr, uint16_t value)
 {
     uint8_t tx[8];
     tx[0] = addr;
@@ -265,19 +268,6 @@ esp_err_t modbus_write_single_register(uint8_t addr, uint16_t reg_addr, uint16_t
     tx[6] = crc & 0xFF;
     tx[7] = (crc >> 8) & 0xFF;
 
-#if defined(CONFIG_GATEWAY_SIMULATE_SENSOR) || defined(SIMULATE_SENSOR)
-    s_relay_desired = (value != 0);
-    s_relay_synced  = true;
-    ESP_LOGI(TAG, "SIM Modbus 0x06 TX: %02X %02X %02X %02X %02X %02X %02X %02X (relay=%s)",
-             tx[0], tx[1], tx[2], tx[3], tx[4], tx[5], tx[6], tx[7],
-             s_relay_desired ? "ON" : "OFF");
-    return ESP_OK;
-#else
-    if (s_bus_mutex && xSemaphoreTake(s_bus_mutex, pdMS_TO_TICKS(MODBUS_BUS_LOCK_TIMEOUT_MS)) != pdTRUE) {
-        return ESP_ERR_TIMEOUT;
-    }
-
-    esp_err_t err = ESP_OK;
     uart_flush_input(s_uart_num);
     uart_write_bytes(s_uart_num, tx, sizeof(tx));
     uart_wait_tx_done(s_uart_num, pdMS_TO_TICKS(100));
@@ -286,12 +276,10 @@ esp_err_t modbus_write_single_register(uint8_t addr, uint16_t reg_addr, uint16_t
     uint8_t rx[16] = {0};
     int hdr_len = uart_read_bytes(s_uart_num, rx, 3, pdMS_TO_TICKS(300));
     if (hdr_len != 3) {
-        err = ESP_ERR_TIMEOUT;
-        goto unlock;
+        return ESP_ERR_TIMEOUT;
     }
     if (rx[0] != addr) {
-        err = ESP_ERR_INVALID_RESPONSE;
-        goto unlock;
+        return ESP_ERR_INVALID_RESPONSE;
     }
     if (rx[1] == (uint8_t)(0x06U | 0x80U)) {
         int crc_tail = uart_read_bytes(s_uart_num, rx + 3, 2, pdMS_TO_TICKS(50));
@@ -299,40 +287,93 @@ esp_err_t modbus_write_single_register(uint8_t addr, uint16_t reg_addr, uint16_t
             uint16_t crc_calc = modbus_crc16(rx, 3);
             uint16_t crc_recv = (uint16_t)rx[3] | ((uint16_t)rx[4] << 8);
             if (crc_calc != crc_recv) {
-                err = ESP_ERR_INVALID_CRC;
-                goto unlock;
+                return ESP_ERR_INVALID_CRC;
             }
         }
         ESP_LOGW(TAG, "Modbus 0x06 exception response: addr=0x%02X code=0x%02X", addr, rx[2]);
-        err = ESP_ERR_INVALID_RESPONSE;
-        goto unlock;
+        return ESP_ERR_INVALID_RESPONSE;
     }
     if (rx[1] != 0x06U) {
-        err = ESP_ERR_INVALID_RESPONSE;
-        goto unlock;
+        return ESP_ERR_INVALID_RESPONSE;
     }
 
     int tail_len = uart_read_bytes(s_uart_num, rx + 3, 5, pdMS_TO_TICKS(300));
     if (tail_len != 5) {
-        err = ESP_ERR_TIMEOUT;
-        goto unlock;
+        return ESP_ERR_TIMEOUT;
     }
 
     uint16_t crc_calc = modbus_crc16(rx, 6);
     uint16_t crc_recv = (uint16_t)rx[6] | ((uint16_t)rx[7] << 8);
     if (crc_calc != crc_recv) {
-        err = ESP_ERR_INVALID_CRC;
-        goto unlock;
+        return ESP_ERR_INVALID_CRC;
     }
     if (memcmp(tx, rx, 6) != 0) {
-        err = ESP_ERR_INVALID_RESPONSE;
-        goto unlock;
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t modbus_sync_desired_relay_if_needed(void)
+{
+    if (atomic_load_explicit(&s_relay_synced, memory_order_acquire)) {
+        return ESP_OK;
+    }
+    if (s_bus_mutex && xSemaphoreTake(s_bus_mutex, pdMS_TO_TICKS(MODBUS_BUS_LOCK_TIMEOUT_MS)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
     }
 
-    s_relay_desired = (value != 0);
-    s_relay_synced  = true;
+    esp_err_t err = ESP_OK;
+    /* Re-check under s_bus_mutex to eliminate cross-core TOCTOU with Core 0 set_relay */
+    if (!atomic_load_explicit(&s_relay_synced, memory_order_acquire)) {
+        bool desired = atomic_load_explicit(&s_relay_desired, memory_order_acquire);
+        err = modbus_write_single_register_locked(MODBUS_RELAY_SLAVE_ADDR,
+                                                  MODBUS_RELAY_REG_ADDR,
+                                                  desired ? 1U : 0U);
+        if (err == ESP_OK) {
+            atomic_store_explicit(&s_relay_synced, true, memory_order_release);
+        }
+    }
 
-unlock:
+    if (s_bus_mutex) {
+        xSemaphoreGive(s_bus_mutex);
+    }
+    return err;
+}
+#endif
+
+esp_err_t modbus_write_single_register(uint8_t addr, uint16_t reg_addr, uint16_t value)
+{
+#if defined(CONFIG_GATEWAY_SIMULATE_SENSOR) || defined(SIMULATE_SENSOR)
+    uint8_t tx[8];
+    tx[0] = addr;
+    tx[1] = 0x06;
+    tx[2] = (reg_addr >> 8) & 0xFF;
+    tx[3] = reg_addr & 0xFF;
+    tx[4] = (value >> 8) & 0xFF;
+    tx[5] = value & 0xFF;
+
+    uint16_t crc = modbus_crc16(tx, 6);
+    tx[6] = crc & 0xFF;
+    tx[7] = (crc >> 8) & 0xFF;
+
+    bool next_state = (value != 0);
+    atomic_store_explicit(&s_relay_desired, next_state, memory_order_release);
+    atomic_store_explicit(&s_relay_synced, true, memory_order_release);
+    ESP_LOGI(TAG, "SIM Modbus 0x06 TX: %02X %02X %02X %02X %02X %02X %02X %02X (relay=%s)",
+             tx[0], tx[1], tx[2], tx[3], tx[4], tx[5], tx[6], tx[7],
+             next_state ? "ON" : "OFF");
+    return ESP_OK;
+#else
+    if (s_bus_mutex && xSemaphoreTake(s_bus_mutex, pdMS_TO_TICKS(MODBUS_BUS_LOCK_TIMEOUT_MS)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    esp_err_t err = modbus_write_single_register_locked(addr, reg_addr, value);
+    if (err == ESP_OK) {
+        atomic_store_explicit(&s_relay_desired, (value != 0), memory_order_release);
+        atomic_store_explicit(&s_relay_synced, true, memory_order_release);
+    }
+
     if (s_bus_mutex) {
         xSemaphoreGive(s_bus_mutex);
     }
@@ -342,21 +383,40 @@ unlock:
 
 void modbus_set_desired_relay_state(bool on)
 {
-    s_relay_desired = on;
-    s_relay_synced  = false;
+#if defined(CONFIG_GATEWAY_SIMULATE_SENSOR) || defined(SIMULATE_SENSOR)
     (void)modbus_write_single_register(MODBUS_RELAY_SLAVE_ADDR,
                                        MODBUS_RELAY_REG_ADDR,
                                        on ? 1U : 0U);
+#else
+    if (s_bus_mutex && xSemaphoreTake(s_bus_mutex, pdMS_TO_TICKS(MODBUS_BUS_LOCK_TIMEOUT_MS)) != pdTRUE) {
+        /* Even on bus lock timeout, record desired state so poll loop retries later */
+        atomic_store_explicit(&s_relay_desired, on, memory_order_release);
+        atomic_store_explicit(&s_relay_synced, false, memory_order_release);
+        return;
+    }
+
+    atomic_store_explicit(&s_relay_desired, on, memory_order_release);
+    atomic_store_explicit(&s_relay_synced, false, memory_order_release);
+    if (modbus_write_single_register_locked(MODBUS_RELAY_SLAVE_ADDR,
+                                            MODBUS_RELAY_REG_ADDR,
+                                            on ? 1U : 0U) == ESP_OK) {
+        atomic_store_explicit(&s_relay_synced, true, memory_order_release);
+    }
+
+    if (s_bus_mutex) {
+        xSemaphoreGive(s_bus_mutex);
+    }
+#endif
 }
 
 bool modbus_is_relay_synced(void)
 {
-    return s_relay_synced;
+    return atomic_load_explicit(&s_relay_synced, memory_order_acquire);
 }
 
 bool modbus_get_relay_state(void)
 {
-    return s_relay_desired;
+    return atomic_load_explicit(&s_relay_desired, memory_order_acquire);
 }
 
 uint8_t modbus_get_quality_mask(void)
@@ -416,10 +476,8 @@ void modbus_poll_all(gateway_telemetry_t *out_telemetry)
             continue;
         }
 
-        if (i == 0 && !s_relay_synced) {
-            if (modbus_write_single_register(MODBUS_RELAY_SLAVE_ADDR,
-                                             MODBUS_RELAY_REG_ADDR,
-                                             s_relay_desired ? 1U : 0U) != ESP_OK) {
+        if (i == 0 && !atomic_load_explicit(&s_relay_synced, memory_order_acquire)) {
+            if (modbus_sync_desired_relay_if_needed() != ESP_OK) {
                 if (dev->err_cnt < UINT16_MAX) {
                     dev->err_cnt++;
                 }

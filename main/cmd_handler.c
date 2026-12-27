@@ -374,8 +374,7 @@ static void handle_single_command(const cmd_message_t *msg)
                         if (s_ctx.set_poll_interval_ms) {
                             s_ctx.set_poll_interval_ms(def_cfg.poll_interval_ms);
                         }
-                        (void)modbus_write_single_register(
-                            MODBUS_RELAY_SLAVE_ADDR, MODBUS_RELAY_REG_ADDR, def_cfg.relay_state ? 1 : 0);
+                        modbus_set_desired_relay_state(def_cfg.relay_state);
                         cJSON_AddBoolToObject(ack, "ok", true);
                         cJSON_AddNumberToObject(ack, "interval_ms", (double)def_cfg.poll_interval_ms);
                         cJSON_AddNumberToObject(ack, "relay", modbus_get_relay_state() ? 1 : 0);

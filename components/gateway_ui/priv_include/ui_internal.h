@@ -31,6 +31,7 @@ extern "C" {
 #define BTN_BIT_TOUCH_WAKE     (1U << 4)
 #define BTN_BIT_PAGE_EDGE      (1U << 5)
 #define BTN_BIT_PASSKEY_UPDATE (1U << 6)
+#define BTN_BIT_STATE_UPDATE   (1U << 7)
 
 typedef enum {
     UI_PAGE_MAIN = 0,

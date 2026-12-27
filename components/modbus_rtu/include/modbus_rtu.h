@@ -23,9 +23,6 @@ typedef struct {
     float    val2;
 } modbus_dev_t;
 
-#define MODBUS_RELAY_SLAVE_ADDR 0x01U
-#define MODBUS_RELAY_REG_ADDR   0x0010U
-
 typedef struct {
     float temperature;
     float humidity;
