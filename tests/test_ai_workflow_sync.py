@@ -75,11 +75,20 @@ class TestAiWorkflowSync(unittest.TestCase):
 
         active_spec_path = (specs_readme.parent / match.group(1)).resolve()
         self.assertTrue(active_spec_path.exists(), f"Active Spec 文件不存在: {active_spec_path}")
-        self.assertIn(
-            "**Status**: `Active`",
-            _read(active_spec_path),
-            f"Active Spec 顶部未标注 **Status**: `Active`: {active_spec_path}",
+        active_spec_text = _read(active_spec_path)
+        is_active = "**Status**: `Active`" in active_spec_text
+        is_frozen = "**Status**: `Completed (Frozen)`" in active_spec_text
+        self.assertTrue(
+            is_active or is_frozen,
+            f"Active Spec 顶部须标注 **Status**: `Active` 或 `Completed (Frozen)`: {active_spec_path}",
         )
+        if is_frozen:
+            unchecked = re.findall(r"^\s*-\s+\[\s\]\s+.+$", active_spec_text, re.MULTILINE)
+            self.assertEqual(
+                unchecked,
+                [],
+                f"Active Spec 标为 Completed (Frozen) 但仍有未完成项: {unchecked[:3]}",
+            )
 
         for skill_name in ("plan-tasks", "review-code", "record-change"):
             skill_path = ROOT / ".agents" / "skills" / skill_name / "SKILL.md"
@@ -101,7 +110,7 @@ class TestAiWorkflowSync(unittest.TestCase):
             )
 
         agents_text = _read(ROOT / "AGENTS.md")
-        for deferred_skill in ("review-code", "record-change"):
+        for deferred_skill in ("plan-tasks", "review-code", "record-change"):
             self.assertIn(
                 deferred_skill,
                 agents_text,
@@ -142,20 +151,26 @@ class TestAiWorkflowSync(unittest.TestCase):
             ROOT / "AGENTS.md",
             WORKFLOW / "CORE.md",
             WORKFLOW / "MEMORY.md",
+            WORKFLOW / "STATES.md",
             *sorted((ROOT / ".agents" / "skills").rglob("SKILL.md")),
         ]
 
         symbol_re = re.compile(
             r"\b(?:"
-            r"s_[a-z0-9_]+_(?:mutex|lock|sem|queue|ring|cnt)"
-            r"|(?:cache_entry|syslog_entry|gateway_net_config|gateway_config)[a-z0-9_]*_t"
-            r"|(?:net_mqtt|edge_cache|edge_ota|edge_seq|edge_syslog|edge_config|cmd_auth)_[a-z0-9_]+"
+            r"s_[a-z0-9_]+_(?:mutex|lock|sem|queue|ring|cnt|desired|synced|seq)"
+            r"|(?:cache_entry|syslog_entry|gateway_net_config|gateway_config|ble_prov|prov_txn|net_mqtt)[a-z0-9_]*_t"
+            r"|(?:net_mqtt|edge_cache|edge_storage|edge_net_config|edge_ota|edge_seq|edge_syslog|edge_config"
+            r"|cmd_auth|cmd_handler|ble_gateway|ble_prov|ble_notify|prov_txn|prov_worker|modbus"
+            r"|gateway_ui|ui_screen|ui_bsp|ota_self_test|telemetry_service)_[a-z0-9_]+"
             r"|[a-z0-9_]+_task"
-            r")\b"
+            r")\b(?![./])"
         )
 
         for doc in guarded_docs:
             text = _read(doc)
+            if doc == WORKFLOW / "STATES.md":
+                # Exclude the illustrative template block at the bottom of STATES.md
+                text = text.split("## 登记模板", 1)[0]
             rel_doc = doc.relative_to(ROOT)
 
             # 1. Check explicit file/dir paths like main/foo.c, components/foo/bar.c, components/{a,b}

@@ -107,10 +107,9 @@ description: >-
 
 ## 5. 版本切换与完结规范
 
-1. **新建版本计划时**：
-   - 创建 `specs/<new_ver>/design.md` 与 `specs/<new_ver>/tasks.md`（顶部标 `Status: Active`）；
-   - 将上一完结版本的 `tasks.md` 顶部标为 `Status: Completed (Frozen)`；
-   - 更新 `specs/README.md` 中的 `Active Spec` 链接与版本台账表。
+1. **版本完结冻结与新建版本计划时**：
+   - **完结冻结（允许版本间空窗期）**：当当前 `Active Spec` 中全部任务均已完成并回勾（不存在任何未完成 `- [ ]` 项）且通过最终收口验收后，可直接将该版本 `tasks.md` 顶部改为 `Status: Completed (Frozen)` 并同步更新 `specs/README.md` 台账状态，无需为了通过守护单测强行新建空的下一版本；
+   - **新建版本计划时**：创建 `specs/<new_ver>/design.md` 与 `specs/<new_ver>/tasks.md`（顶部标 `Status: Active`），确保上一完结版本已标为 `Status: Completed (Frozen)`，并更新 `specs/README.md` 中的 `Active Spec` 链接与版本台账表。
 2. **执行演进偏离原描述时**：
    - 子任务验收通过并回勾 `[x]` 时，若实测方案相对原 `Spec` 有重要调优演进，可在该任务末尾追加一行 `- Archive: [YYYYMMDD-slug.md](../../docs/changes/YYYYMMDD-slug.md)（简述实测落地口径）`，保持任务清单与工程事实一致。
 3. **规范自检**：

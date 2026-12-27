@@ -33,4 +33,4 @@ Wokwi simulation (`diagram.json` + `wokwi.toml`) and MQTTX end-to-end checks are
 执行代码修改、功能开发或排错任务时，按 [ai-workflow/CORE.md](ai-workflow/CORE.md) 流程执行（双闸门、两级红线、证据标签），并读取 [ai-workflow/MEMORY.md](ai-workflow/MEMORY.md)、[ai-workflow/STATES.md](ai-workflow/STATES.md) 索引与 `ai-workflow/pitfalls/` 命中项。进度主记录见 [specs/README.md](specs/README.md) 指向的活跃 `tasks.md`。
 纯问答或只读查询无需触发完整流程。规范冲突时以本文件的不变量与验证命令为准。
 
-- **按需加载与闸门 2 回调**：禁止在编码阶段提前读取 `ai-workflow/reference/`、`review-code` 或 `record-change`；显式要求“审核代码 / 审查实现 / Code Review”时按需加载 `review-code`（只读举证反例与收敛判停，不直接改业务代码）；任务交付时停在闸门 2，附上验证证据与待落盘清单（待回勾的 `tasks.md` 编号 + 待归档 `docs/changes/YYYYMMDD-<slug>.md` 路径），**禁止在用户回复 `验收通过` 前提前回勾 `tasks.md` 或写归档正文**，收到 `验收通过` 后再回调回勾并按需加载 `record-change` 落盘。
+- **按需加载与闸门 2 回调**：禁止在编码阶段提前读取 `ai-workflow/reference/`、`plan-tasks`、`review-code` 或 `record-change`；显式要求“审核代码 / 审查实现 / Code Review”时按需加载 `review-code`（只读举证反例与收敛判停，不直接改业务代码）；任务交付时停在闸门 2，附上验证证据与待落盘清单（待回勾的 `tasks.md` 编号 + 待归档 `docs/changes/YYYYMMDD-<slug>.md` 路径），**禁止在用户回复 `验收通过` 前提前回勾 `tasks.md` 或写归档正文**，收到 `验收通过` 后再回调回勾并按需加载 `record-change` 落盘。

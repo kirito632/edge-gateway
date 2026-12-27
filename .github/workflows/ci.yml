@@ -21,7 +21,9 @@ jobs:
       - name: Verify host C compiler
         run: gcc --version
 
-      - name: Run host unit tests (Python + compiled C suite)
+      - name: Run host unit tests (Python + compiled C suite with ASan/UBSan)
+        env:
+          HOST_C_SANITIZE: "1"
         run: python -m unittest discover -s tests -v
 
   firmware-build:
@@ -37,6 +39,8 @@ jobs:
       - name: Build four isolated configurations and verify 2.5MB OTA slot budget
         run: |
           set -euo pipefail
+          # GitHub Actions overrides container ENTRYPOINT, so initialize ESP-IDF env explicitly
+          . "${IDF_PATH:-/opt/esp/idf}/export.sh"
           OTA_LIMIT=$((0x280000))
           check_bin_size() {
             local build_dir="$1"

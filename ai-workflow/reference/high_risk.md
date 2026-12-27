@@ -1,6 +1,6 @@
 # 高风险任务与无 Git 快照补充（按需读取）
 
-触发条件（与 R/N 轨道正交，叠加执行）：**改 Flash 持久化格式/分区布局/NVS 语义**、**改双核并发/看门狗/OTA 回滚逻辑**、**破坏性 MQTT 协议变更**、**改 ≥5 个手写文件**，或 **无 Git 项目**。
+触发条件（与 R/N 轨道正交，叠加执行）：**改 Flash 持久化格式/分区布局/NVS 语义**、**改双核并发/看门狗/OTA 回滚逻辑**、**破坏性 MQTT 协议变更**、**改 ≥6 个手写文件**（与 `plan-tasks` 单任务 `≤5` 个手写文件上限衔接），或 **无 Git 项目**。
 
 ## 1. 高风险任务（Git 项目）
 - **必须建 `task.md`**，状态、`plan_version`、`approved_version` 只记在 `task.md` 元信息中（不另建 `status.json`）。每次闸门 1 方案变更 `plan_version` +1；开发者批准后令 `approved_version = plan_version`，二者相等方可进入 Step 5。
