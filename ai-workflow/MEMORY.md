@@ -5,7 +5,7 @@
 
 ```yaml
 status: initialized
-last_updated: 2026-12-24
+last_updated: 2026-12-27
 ```
 
 ## 一、Day 0 定标
@@ -34,12 +34,12 @@ last_updated: 2026-12-24
 
 | AGENTS 不变量 | 主要代码 / 配置 | 守护测试 / 验证方式 |
 |---|---|---|
-| #1 双核分工与看门狗 | `main/app_main.c`、`components/gateway_ui/` | `idf.py build` + Wokwi 仿真（`MANUAL`） |
-| #2 NOR Flash 环形缓存 v2 | `components/edge_storage/edge_storage.c`、`partitions.csv` | `tests/test_c_host_suite.py` |
-| #3 存储分层与 NVS 磨损保护 | `components/edge_storage/edge_storage.c` | `idf.py build` + Wokwi/MQTT 持久化验证（`MANUAL`） |
-| #4 QoS1 PUBACK 与下行解耦 | `components/net_mqtt/net_mqtt.c`、`main/app_main.c` | `idf.py build` + Wokwi/MQTTX 联调（`MANUAL`） |
-| #5 双 OTA 防变砖回滚 | `components/edge_ota/edge_ota.c`、`partitions.csv`、`sdkconfig.defaults` | `idf.py build` + Wokwi/MQTT OTA 自检（`MANUAL`） |
-| #6 硬件/分区/仿真对齐 | `partitions.csv`、`sdkconfig.defaults`、`diagram.json` | `idf.py build` + Wokwi 外设核对（`MANUAL`） |
+| #1 双核分工与看门狗 | `main/telemetry_service.c`、`main/cmd_handler.c`、`components/gateway_ui/` | `idf.py build` + Wokwi 仿真（`MANUAL`） |
+| #2 NOR Flash 环形缓存与日志 | `components/edge_storage/edge_storage.c`、`components/edge_storage/edge_syslog.c`、`partitions.csv` | `tests/test_c_host_suite.py` |
+| #3 存储分层与 NVS 磨损保护 | `components/edge_storage/edge_config.c`、`components/edge_storage/edge_storage.c` | `tests/test_c_host_suite.py` + `idf.py build` |
+| #4 QoS1 PUBACK 与双入口控制解耦 | `components/net_mqtt/net_mqtt.c`、`main/telemetry_service.c`、`main/cmd_handler.c` | `tests/test_c_host_suite.py` + `tests/test_cmd_auth.py` + Wokwi/MQTTX（`MANUAL`） |
+| #5 双 OTA 防变砖回滚 | `components/edge_ota/edge_ota.c`、`main/ota_self_test.c`、`partitions.csv`、`sdkconfig.defaults` | `tests/test_cmd_auth.py` + `idf.py build` + OTA 自检（`MANUAL`） |
+| #6 硬件/分区/仿真对齐 | `partitions.csv`、`sdkconfig.defaults`、`diagram.json` | `tests/test_partition_layout.py` + `tests/test_modbus_protocol.py` + Wokwi（`MANUAL`） |
 
 ## 三、高频避坑
 

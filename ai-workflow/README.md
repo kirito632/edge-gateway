@@ -1,4 +1,4 @@
-# AI-Workflow v4.5：个人 AI 结对开发规范（esp32-s3-edge-gateway 版）
+# AI-Workflow v4.6：个人 AI 结对开发规范（esp32-s3-edge-gateway 版）
 
 目标：**规划阶段把不确定的全部确定，最少轮次一次做对，不连锁破坏其他功能**。本文件供人类开发者查阅，AI 执行任务无需读取。
 
@@ -21,7 +21,8 @@
 | `MEMORY.md` | Day 0 定标、不变量落点索引、高频避坑（≤100 行） | 每个任务必读 |
 | `STATES.md` | 状态机与错误码契约 + 守护测试/验证方式 | 读索引，命中再读块 |
 | `pitfalls/` | 踩坑记录库 | 按模块/标签检索 |
-| `../.agents/skills/plan-tasks/SKILL.md` | 版本级 Spec 与 `tasks.md` 拆解编写规范 | 新建/拆分/审计 `specs/<ver>/` 时加载 |
+| `../.agents/skills/plan-tasks/SKILL.md` | 版本级 Spec、`tasks.md` 拆解与 5 类测试特征映射规范 | 新建/拆分/审计 `specs/<ver>/` 时加载 |
+| `../.agents/skills/review-code/SKILL.md` | 独立对抗代码审查规范（只读找反例、四级分类与 1 轮增量收敛判停） | 用户要求“审核代码”或里程碑 `Review Gate` 时加载 |
 | `../.agents/skills/record-change/SKILL.md` | 问题修复/性能优化/功能改动归档规范（写入 `docs/changes/`） | 闸门 2 回复`验收通过`后按需加载 |
 | `templates/task_template.md` | 任务卡片（任务状态唯一记录） | R 轨 / ≥3 文件 / 跨会话 / 高风险 |
 | `templates/handover_template.md` | 长会话交接卡 | 超过 ~20 轮或换会话时 |
@@ -43,6 +44,11 @@
 **回复闸门 1**：回 `按默认`（N 轨），或逐条改答案；R 轨回 `同意` / `批准`。
 
 **回复闸门 2**：回 `验收通过`（AI 执行交付说明中列出的落盘：`MEMORY.md` / `pitfalls/` / 活跃 `specs/<ver>/tasks.md` 回勾，若属问题修复、性能优化或功能改动则按 `.agents/skills/record-change/SKILL.md` 归档至 `docs/changes/`）；有未验证项需放行时回 `接受风险：<项>`。
+
+**独立审查（推荐在里程碑 Checkpoint 开新会话执行）**：
+
+> 审核代码：【范围：当前未提交 `git diff` / 指定 commit / 里程碑 `M1`】。
+> 按 `.agents/skills/review-code/SKILL.md` 执行只读对抗审查：对照 `AGENTS.md` 与 `STATES.md` 构造反例，宿主机可测疑点须先在临时目录跑出复现证据再标 `CONFIRMED`，并给出是否达到收敛判停线（`CONVERGED`）。
 
 **熔断**：
 

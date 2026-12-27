@@ -81,9 +81,123 @@ class TestAiWorkflowSync(unittest.TestCase):
             f"Active Spec 顶部未标注 **Status**: `Active`: {active_spec_path}",
         )
 
-        for skill_name in ("plan-tasks", "record-change"):
+        for skill_name in ("plan-tasks", "review-code", "record-change"):
             skill_path = ROOT / ".agents" / "skills" / skill_name / "SKILL.md"
             self.assertTrue(skill_path.exists(), f"缺少 Skill: {skill_path.relative_to(ROOT)}")
+            skill_text = _read(skill_path)
+            self.assertTrue(
+                skill_text.startswith("---\n") or skill_text.startswith("---\r\n"),
+                f"{skill_path.relative_to(ROOT)} 缺少 YAML frontmatter 起始标记",
+            )
+            self.assertIn(
+                f"name: {skill_name}",
+                skill_text,
+                f"{skill_path.relative_to(ROOT)} frontmatter 缺少匹配的 name: {skill_name}",
+            )
+            self.assertIn(
+                "description:",
+                skill_text,
+                f"{skill_path.relative_to(ROOT)} frontmatter 缺少 description 字段",
+            )
+
+        agents_text = _read(ROOT / "AGENTS.md")
+        for deferred_skill in ("review-code", "record-change"):
+            self.assertIn(
+                deferred_skill,
+                agents_text,
+                f"AGENTS.md 按需加载约束缺少 {deferred_skill} 声明",
+            )
+
+        # Single-source-of-truth guard: AGENTS.md / ai-workflow / skills must never hardcode
+        # a versioned specs/vX.Y/tasks.md link (only specs/README.md owns Active Spec).
+        no_hardcoded_ver_docs = [
+            ROOT / "AGENTS.md",
+            WORKFLOW / "CORE.md",
+            WORKFLOW / "MEMORY.md",
+            WORKFLOW / "README.md",
+            *sorted((ROOT / ".agents" / "skills").rglob("SKILL.md")),
+        ]
+        for doc in no_hardcoded_ver_docs:
+            leaked = re.findall(r"specs/v\d+\.\d+/(?:tasks|design)\.md", _read(doc))
+            self.assertEqual(
+                leaked,
+                [],
+                f"{doc.relative_to(ROOT)} 硬编码了具体版本 spec 路径 {leaked}，应统一指向 specs/README.md",
+            )
+
+    def test_workflow_referenced_components_and_c_symbols_exist(self) -> None:
+        """Prevent false-green drift when code renames locks, queues, types, tasks, or components."""
+        c_sources = [
+            *sorted((ROOT / "main").rglob("*.[ch]")),
+            *sorted((ROOT / "components").rglob("*.[ch]")),
+        ]
+        self.assertTrue(c_sources, "未找到 main/ 或 components/ 下的 C/H 源码")
+
+        # Strip C block/line comments so retired names left only in historical comments still fail!
+        comment_re = re.compile(r"/\*.*?\*/|//[^\n]*", re.DOTALL)
+        live_code = "\n".join(comment_re.sub(" ", _read(p)) for p in c_sources)
+        live_tokens = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", live_code))
+
+        guarded_docs = [
+            ROOT / "AGENTS.md",
+            WORKFLOW / "CORE.md",
+            WORKFLOW / "MEMORY.md",
+            *sorted((ROOT / ".agents" / "skills").rglob("SKILL.md")),
+        ]
+
+        symbol_re = re.compile(
+            r"\b(?:"
+            r"s_[a-z0-9_]+_(?:mutex|lock|sem|queue|ring|cnt)"
+            r"|(?:cache_entry|syslog_entry|gateway_net_config|gateway_config)[a-z0-9_]*_t"
+            r"|(?:net_mqtt|edge_cache|edge_ota|edge_seq|edge_syslog|edge_config|cmd_auth)_[a-z0-9_]+"
+            r"|[a-z0-9_]+_task"
+            r")\b"
+        )
+
+        for doc in guarded_docs:
+            text = _read(doc)
+            rel_doc = doc.relative_to(ROOT)
+
+            # 1. Check explicit file/dir paths like main/foo.c, components/foo/bar.c, components/{a,b}
+            for brace_match in re.finditer(r"`components/\{([^}]+)\}`", text):
+                for comp in (c.strip() for c in brace_match.group(1).split(",") if c.strip()):
+                    comp_dir = ROOT / "components" / comp
+                    self.assertTrue(
+                        comp_dir.is_dir(),
+                        f"{rel_doc} 引用了不存在的组件目录: components/{comp}",
+                    )
+                # Ensure brace list stays complete against real components/ subdirectories
+                listed = {c.strip() for c in brace_match.group(1).split(",") if c.strip()}
+                actual = {
+                    p.name
+                    for p in (ROOT / "components").iterdir()
+                    if p.is_dir() and (p / "CMakeLists.txt").exists()
+                }
+                self.assertEqual(
+                    listed,
+                    actual,
+                    f"{rel_doc} 组件枚举与 components/ 实际组件集合不一致: diff={actual ^ listed}",
+                )
+
+            for path_ref in re.findall(r"`((?:main|components)/[A-Za-z0-9_./-]+)`", text):
+                if "{" in path_ref or "..." in path_ref:
+                    continue
+                target = ROOT / path_ref.rstrip("/")
+                self.assertTrue(
+                    target.exists(),
+                    f"{rel_doc} 引用了不存在的源码路径: {path_ref}",
+                )
+
+            # 2. Check backticked C identifiers against live (comment-stripped) firmware tokens
+            for code_span in re.findall(r"`([^`\n]+)`", text):
+                if "..." in code_span or "<" in code_span or "*" in code_span:
+                    continue
+                for sym in symbol_re.findall(code_span):
+                    self.assertIn(
+                        sym,
+                        live_tokens,
+                        f"{rel_doc} 引用了源码中已不存在（或仅残留于注释）的 C 符号: {sym}",
+                    )
 
     def test_all_workflow_markdown_clean_of_control_chars(self) -> None:
         md_files = [

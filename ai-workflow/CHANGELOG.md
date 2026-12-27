@@ -1,5 +1,8 @@
 # 变更记录
 
+## v4.6（2026-12-27）
+- **渐进式独立代码审查、五类测试特征映射与规范符号存活守护**：新增按需加载 Workspace Skill `.agents/skills/review-code/SKILL.md`（仅在显式要求“审核代码/审查实现/Code Review”或里程碑 `Review Gate` 时激活；确立只读零污染铁律、临时探针反例举证制、`CONFIRMED/LIKELY/RISK/FALSE_POSITIVE` 四级分类、优先做减法消状态原则及“1 轮增量复审即封版”的收敛判停线）；升级 `.agents/skills/plan-tasks/SKILL.md`（新增 5 类测试按改动特征强制映射矩阵、里程碑 `Review Gate` 开发者分阶段提交卡点，并同步 `ble_gateway` 与三把独立锁现状）；全量对齐 `AGENTS.md`、`MEMORY.md` §二与 `CORE.md` 至 `v1.5` 代码现状（消除硬编码活跃版本号、`s_flash_mutex` 与 `s_last_puback_msg_id` 历史漂移，统一高风险文件阈值为 `≥6`、红线 #2 纳入 `"gw_net"`）；`STATES.md` 登记模板新增 `核心不变量` 字段；`tests/test_c_host_suite.py` 新增 `HOST_C_SANITIZE` 自适应 ASan+UBSan 探针；`tests/test_ai_workflow_sync.py` 新增单一活跃版本防硬编码断言与规范 C 符号/组件源码存活校验，彻底杜绝规范假绿灯。
+
 ## v4.5（2026-11-29）
 - **上游版本级 Spec 规划体系与规范守护测试**：新增按需加载 Workspace Skill `.agents/skills/plan-tasks/SKILL.md` 与版本索引 `specs/README.md`（声明唯一 `Active Spec`，冻结 `v1.0` 基线、预置 `v1.1` 活跃骨架），分离 `Offline Gate`（宿主机 `unittest` + `idf.py build`）与 `Hardware/Sim Gate`（Wokwi/真机/MQTTX）；在 `AGENTS.md` 补齐「按需加载与闸门 2 回调」顶层硬约束；`CORE.md`、`STATES.md`、`README.md`、`templates/task_template.md` 统一升至 `v4.5` 并接入活跃 `specs/<ver>/tasks.md`；新增离线守护测试 `tests/test_ai_workflow_sync.py` 自动防止规范漂移与控制字符混入。
 

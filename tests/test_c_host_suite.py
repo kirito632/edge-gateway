@@ -54,6 +54,60 @@ def _write_forwarding_headers(inc_dir: Path) -> None:
         hdr.write_text(f'#include "{shim_h}"\n', encoding="utf-8")
 
 
+def _resolve_sanitizer_flags(cc: str, tmp_path: Path, sub_env: dict[str, str]) -> list[str]:
+    """Probe and return ASan/UBSan flags based on HOST_C_SANITIZE (auto|1|0).
+
+    - 'auto' (default): enable ASan+UBSan (or UBSan) when compiler+linker+runtime support it;
+      gracefully fall back to [] on toolchains without sanitizer libs (e.g. Windows MinGW-w64).
+    - '1': strictly require sanitizer support (for Linux CI gate).
+    - '0': disable sanitizers explicitly.
+    """
+    mode = sub_env.get("HOST_C_SANITIZE", "auto").strip().lower()
+    if mode in ("0", "false", "no", "off"):
+        return []
+    if mode not in ("", "auto", "1", "true", "yes", "on"):
+        raise ValueError(f"Unsupported HOST_C_SANITIZE={mode!r} (expected auto, 1, or 0)")
+
+    probe_src = tmp_path / "san_probe.c"
+    probe_exe = tmp_path / ("san_probe.exe" if os.name == "nt" else "san_probe")
+    probe_src.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+
+    candidates = (
+        ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"],
+        ["-fsanitize=undefined", "-fno-sanitize-recover=all", "-g"],
+    )
+    last_err = ""
+    for flags in candidates:
+        comp = subprocess.run(
+            [cc, "-std=c11", *flags, str(probe_src), "-o", str(probe_exe)],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            env=sub_env,
+            check=False,
+        )
+        if comp.returncode == 0:
+            run = subprocess.run(
+                [str(probe_exe)],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                env=sub_env,
+                check=False,
+            )
+            if run.returncode == 0:
+                return list(flags)
+            last_err = run.stderr or run.stdout
+        else:
+            last_err = comp.stderr or comp.stdout
+
+    if mode in ("1", "true", "yes", "on"):
+        raise RuntimeError(
+            f"HOST_C_SANITIZE={mode} required sanitizer support, but probe failed with {cc}:\n{last_err}"
+        )
+    return []
+
+
 class TestHostCSuite(unittest.TestCase):
     def test_compile_and_run_c_storage_and_modbus(self) -> None:
         cc = _find_host_cc()
@@ -95,12 +149,18 @@ class TestHostCSuite(unittest.TestCase):
             if tmp_parent is not None:
                 sub_env["TMP"] = str(tmp_path)
                 sub_env["TEMP"] = str(tmp_path)
+            # FreeRTOS mutex/queue shims allocate singleton handles for process lifetime like MCU tasks
+            sub_env.setdefault("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1")
+            sub_env.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+
+            san_flags = _resolve_sanitizer_flags(cc, tmp_path, sub_env)
 
             cjson_obj = tmp_path / "cJSON.o"
             cjson_cmd = [
                 cc,
                 "-std=c11",
                 "-O2",
+                *san_flags,
                 f"-I{cjson_dir}",
                 "-c",
                 str(cjson_src),
@@ -139,6 +199,7 @@ class TestHostCSuite(unittest.TestCase):
                 "-Wall",
                 "-Wextra",
                 "-Werror",
+                *san_flags,
                 f"-I{inc_dir}",
                 f"-I{HOST_C_DIR}",
                 f"-I{cjson_dir}",
