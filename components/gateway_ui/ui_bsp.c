@@ -155,30 +155,43 @@ void ui_bsp_buttons_init(TaskHandle_t notify_task)
 {
     s_notify_task = notify_task;
 
-    uint64_t mask = 0;
-#if CONFIG_GATEWAY_BTN_PAGE_PIN >= 0
-    mask |= (1ULL << CONFIG_GATEWAY_BTN_PAGE_PIN);
-#endif
+    uint64_t negedge_mask = 0;
 #if CONFIG_GATEWAY_BTN_UP_PIN >= 0
-    mask |= (1ULL << CONFIG_GATEWAY_BTN_UP_PIN);
+    negedge_mask |= (1ULL << CONFIG_GATEWAY_BTN_UP_PIN);
 #endif
 #if CONFIG_GATEWAY_BTN_DOWN_PIN >= 0
-    mask |= (1ULL << CONFIG_GATEWAY_BTN_DOWN_PIN);
+    negedge_mask |= (1ULL << CONFIG_GATEWAY_BTN_DOWN_PIN);
 #endif
 #if CONFIG_GATEWAY_SIM_OFFLINE_SW_PIN >= 0
-    mask |= (1ULL << CONFIG_GATEWAY_SIM_OFFLINE_SW_PIN);
+    negedge_mask |= (1ULL << CONFIG_GATEWAY_SIM_OFFLINE_SW_PIN);
 #endif
 
-    if (mask != 0) {
+    if (negedge_mask != 0) {
         gpio_config_t io_cfg = {
-            .pin_bit_mask = mask,
+            .pin_bit_mask = negedge_mask,
             .mode         = GPIO_MODE_INPUT,
             .pull_up_en   = GPIO_PULLUP_ENABLE,
             .pull_down_en = GPIO_PULLDOWN_DISABLE,
             .intr_type    = GPIO_INTR_NEGEDGE,
         };
         ESP_ERROR_CHECK(gpio_config(&io_cfg));
+    }
 
+    /* PAGE button uses ANYEDGE so ui_ctrl_task detects release short-press vs 3s hold */
+#if CONFIG_GATEWAY_BTN_PAGE_PIN >= 0
+    {
+        gpio_config_t page_cfg = {
+            .pin_bit_mask = (1ULL << CONFIG_GATEWAY_BTN_PAGE_PIN),
+            .mode         = GPIO_MODE_INPUT,
+            .pull_up_en   = GPIO_PULLUP_ENABLE,
+            .pull_down_en = GPIO_PULLDOWN_DISABLE,
+            .intr_type    = GPIO_INTR_ANYEDGE,
+        };
+        ESP_ERROR_CHECK(gpio_config(&page_cfg));
+    }
+#endif
+
+    if (negedge_mask != 0 || CONFIG_GATEWAY_BTN_PAGE_PIN >= 0) {
         esp_err_t isr_err = gpio_install_isr_service(0);
         if (isr_err != ESP_OK && isr_err != ESP_ERR_INVALID_STATE) {
             ESP_ERROR_CHECK(isr_err);
@@ -192,7 +205,7 @@ void ui_bsp_buttons_init(TaskHandle_t notify_task)
 #if CONFIG_GATEWAY_BTN_PAGE_PIN >= 0
         ESP_ERROR_CHECK(gpio_isr_handler_add(CONFIG_GATEWAY_BTN_PAGE_PIN,
                                              btn_isr_handler,
-                                             (void *)(uintptr_t)BTN_BIT_PAGE));
+                                             (void *)(uintptr_t)BTN_BIT_PAGE_EDGE));
 #endif
 #if CONFIG_GATEWAY_BTN_UP_PIN >= 0
         ESP_ERROR_CHECK(gpio_isr_handler_add(CONFIG_GATEWAY_BTN_UP_PIN,
@@ -205,6 +218,15 @@ void ui_bsp_buttons_init(TaskHandle_t notify_task)
                                              (void *)(uintptr_t)BTN_BIT_DOWN));
 #endif
     }
+}
+
+int ui_bsp_read_page_btn_level(void)
+{
+#if CONFIG_GATEWAY_BTN_PAGE_PIN >= 0
+    return gpio_get_level(CONFIG_GATEWAY_BTN_PAGE_PIN);
+#else
+    return 1;
+#endif
 }
 
 bool ui_bsp_debounce_accept(int64_t now_us, int64_t *last_trigger_us)

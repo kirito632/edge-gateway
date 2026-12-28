@@ -51,12 +51,14 @@ def format_telemetry_json(
     relay: int,
     ts_ms: int,
     quality_mask: int | None = None,
+    epoch_s: int | None = None,
 ) -> str:
     q_part = f',"q":{quality_mask}' if quality_mask is not None else ""
+    epoch_part = f',"epoch":{epoch_s}' if epoch_s is not None else ""
     return (
         f'{{"boot":{boot_id},"seq":{seq},"temp":{temp:.1f},'
         f'"humi":{humi:.1f},"light":{light:.0f},"relay":{1 if relay else 0},'
-        f'"ts":{ts_ms}{q_part}}}'
+        f'"ts":{ts_ms}{q_part}{epoch_part}}}'
     )
 
 
@@ -143,6 +145,25 @@ class TestDualChannelTelemetry(unittest.TestCase):
         self.assertLessEqual(len(payload.encode("utf-8")), 127)
         parsed = json.loads(payload)
         self.assertEqual(parsed["q"], 3)
+
+    def test_online_telemetry_json_with_epoch_fits_in_160b_buf(self):
+        payload = format_telemetry_json(
+            boot_id=0xFFFFFFFF,
+            seq=0xFFFFFFFF,
+            temp=-99.9,
+            humi=100.0,
+            light=99999.0,
+            relay=1,
+            ts_ms=0xFFFFFFFF,
+            quality_mask=127,
+            epoch_s=4102444800,
+        )
+        raw = payload.encode("utf-8")
+        # Exceeds legacy 128B buffer, fits comfortably inside v1.5 160B online buffer
+        self.assertGreater(len(raw), 127)
+        self.assertLessEqual(len(raw), 159)
+        parsed = json.loads(payload)
+        self.assertEqual(parsed["epoch"], 4102444800)
 
     def test_offline_backfill_preserves_strict_history_fifo_while_live_stays_realtime(self):
         cache = _FifoCacheStub()

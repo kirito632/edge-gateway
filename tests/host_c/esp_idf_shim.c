@@ -49,10 +49,13 @@ typedef struct {
 
 /* ---- Simulated NVS ---- */
 #define SHIM_NVS_MAX_ENTRIES 32
+#define SHIM_NVS_MAX_BLOB    512
 typedef enum {
     SHIM_NVS_NONE = 0,
     SHIM_NVS_U8,
     SHIM_NVS_U32,
+    SHIM_NVS_BLOB,
+    SHIM_NVS_STR,
 } shim_nvs_type_t;
 
 typedef struct {
@@ -61,6 +64,8 @@ typedef struct {
     char            key[16];
     shim_nvs_type_t type;
     uint32_t        val;
+    uint8_t         blob[SHIM_NVS_MAX_BLOB];
+    size_t          blob_len;
 } shim_nvs_entry_t;
 
 typedef struct {
@@ -97,8 +102,9 @@ const char *esp_err_to_name(esp_err_t code)
     case ESP_ERR_TIMEOUT:          return "ESP_ERR_TIMEOUT";
     case ESP_ERR_INVALID_RESPONSE: return "ESP_ERR_INVALID_RESPONSE";
     case ESP_ERR_INVALID_CRC:      return "ESP_ERR_INVALID_CRC";
-    case ESP_ERR_NVS_NOT_FOUND:    return "ESP_ERR_NVS_NOT_FOUND";
-    default:                       return "ESP_ERR_UNKNOWN";
+    case ESP_ERR_NVS_NOT_FOUND:      return "ESP_ERR_NVS_NOT_FOUND";
+    case ESP_ERR_NVS_INVALID_LENGTH: return "ESP_ERR_NVS_INVALID_LENGTH";
+    default:                         return "ESP_ERR_UNKNOWN";
     }
 }
 
@@ -456,6 +462,88 @@ esp_err_t nvs_set_u8(nvs_handle_t handle, const char *key, uint8_t value)
     return ESP_OK;
 }
 
+esp_err_t nvs_get_blob(nvs_handle_t handle, const char *key, void *out_value, size_t *length)
+{
+    if (!length) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    shim_nvs_entry_t *e = find_nvs_entry(handle, key, false);
+    if (!e || e->type != SHIM_NVS_BLOB) {
+        return ESP_ERR_NVS_NOT_FOUND;
+    }
+    if (!out_value) {
+        *length = e->blob_len;
+        return ESP_OK;
+    }
+    if (*length < e->blob_len) {
+        *length = e->blob_len;
+        return ESP_ERR_NVS_INVALID_LENGTH;
+    }
+    if (e->blob_len > 0U) {
+        memcpy(out_value, e->blob, e->blob_len);
+    }
+    *length = e->blob_len;
+    return ESP_OK;
+}
+
+esp_err_t nvs_set_blob(nvs_handle_t handle, const char *key, const void *value, size_t length)
+{
+    if (!value || length > SHIM_NVS_MAX_BLOB) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    shim_nvs_entry_t *e = find_nvs_entry(handle, key, true);
+    if (!e) {
+        return ESP_ERR_NO_MEM;
+    }
+    e->type     = SHIM_NVS_BLOB;
+    e->blob_len = length;
+    if (length > 0U) {
+        memcpy(e->blob, value, length);
+    }
+    return ESP_OK;
+}
+
+esp_err_t nvs_get_str(nvs_handle_t handle, const char *key, char *out_value, size_t *length)
+{
+    if (!length) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    shim_nvs_entry_t *e = find_nvs_entry(handle, key, false);
+    if (!e || e->type != SHIM_NVS_STR) {
+        return ESP_ERR_NVS_NOT_FOUND;
+    }
+    if (!out_value) {
+        *length = e->blob_len;
+        return ESP_OK;
+    }
+    if (*length < e->blob_len) {
+        *length = e->blob_len;
+        return ESP_ERR_NVS_INVALID_LENGTH;
+    }
+    memcpy(out_value, e->blob, e->blob_len);
+    *length = e->blob_len;
+    return ESP_OK;
+}
+
+esp_err_t nvs_set_str(nvs_handle_t handle, const char *key, const char *value)
+{
+    if (!value) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    size_t slen = strlen(value) + 1U;
+    if (slen > SHIM_NVS_MAX_BLOB) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    shim_nvs_entry_t *e = find_nvs_entry(handle, key, true);
+    if (!e) {
+        return ESP_ERR_NO_MEM;
+    }
+    e->type     = SHIM_NVS_STR;
+    e->blob_len = slen;
+    memcpy(e->blob, value, slen);
+    return ESP_OK;
+}
+
 esp_err_t nvs_commit(nvs_handle_t handle)
 {
     if (handle < 1U || handle > 8U || !s_nvs_handles[handle - 1U].open) {
@@ -642,4 +730,164 @@ esp_err_t esp_ota_get_state_partition(const esp_partition_t *partition, esp_ota_
 void shim_set_ota_pending_verify(bool pending)
 {
     s_ota_pending_verify = pending;
+}
+
+/* ---- FIPS 180-4 SHA-256 & RFC 2104 HMAC-SHA256 for host cmd_auth.c testing ---- */
+static const uint32_t s_sha256_k[64] = {
+    0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+    0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+    0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+    0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+    0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+    0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+    0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+    0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
+};
+
+static inline uint32_t sha_rotr(uint32_t x, uint32_t n)
+{
+    return (x >> n) | (x << (32U - n));
+}
+
+typedef struct {
+    uint32_t h[8];
+    uint8_t  buf[64];
+    size_t   buf_len;
+    uint64_t total_bits;
+} shim_sha256_ctx_t;
+
+static void sha256_compress(shim_sha256_ctx_t *ctx, const uint8_t block[64])
+{
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)block[i * 4] << 24) |
+               ((uint32_t)block[i * 4 + 1] << 16) |
+               ((uint32_t)block[i * 4 + 2] << 8) |
+               ((uint32_t)block[i * 4 + 3]);
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = sha_rotr(w[i - 15], 7) ^ sha_rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = sha_rotr(w[i - 2], 17) ^ sha_rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+
+    uint32_t a = ctx->h[0], b = ctx->h[1], c = ctx->h[2], d = ctx->h[3];
+    uint32_t e = ctx->h[4], f = ctx->h[5], g = ctx->h[6], h = ctx->h[7];
+
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1    = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25);
+        uint32_t ch    = (e & f) ^ ((~e) & g);
+        uint32_t temp1 = h + S1 + ch + s_sha256_k[i] + w[i];
+        uint32_t S0    = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22);
+        uint32_t maj   = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t temp2 = S0 + maj;
+
+        h = g; g = f; f = e; e = d + temp1;
+        d = c; c = b; b = a; a = temp1 + temp2;
+    }
+
+    ctx->h[0] += a; ctx->h[1] += b; ctx->h[2] += c; ctx->h[3] += d;
+    ctx->h[4] += e; ctx->h[5] += f; ctx->h[6] += g; ctx->h[7] += h;
+}
+
+static void sha256_init(shim_sha256_ctx_t *ctx)
+{
+    ctx->h[0] = 0x6a09e667U; ctx->h[1] = 0xbb67ae85U; ctx->h[2] = 0x3c6ef372U; ctx->h[3] = 0xa54ff53aU;
+    ctx->h[4] = 0x510e527fU; ctx->h[5] = 0x9b05688cU; ctx->h[6] = 0x1f83d9abU; ctx->h[7] = 0x5be0cd19U;
+    ctx->buf_len    = 0;
+    ctx->total_bits = 0;
+}
+
+static void sha256_update(shim_sha256_ctx_t *ctx, const uint8_t *data, size_t len)
+{
+    ctx->total_bits += (uint64_t)len * 8ULL;
+    size_t i = 0;
+    while (i < len) {
+        size_t take = 64U - ctx->buf_len;
+        if (take > len - i) {
+            take = len - i;
+        }
+        memcpy(ctx->buf + ctx->buf_len, data + i, take);
+        ctx->buf_len += take;
+        i += take;
+        if (ctx->buf_len == 64U) {
+            sha256_compress(ctx, ctx->buf);
+            ctx->buf_len = 0;
+        }
+    }
+}
+
+static void sha256_final(shim_sha256_ctx_t *ctx, uint8_t out[32])
+{
+    ctx->buf[ctx->buf_len++] = 0x80U;
+    if (ctx->buf_len > 56U) {
+        memset(ctx->buf + ctx->buf_len, 0, 64U - ctx->buf_len);
+        sha256_compress(ctx, ctx->buf);
+        ctx->buf_len = 0;
+    }
+    memset(ctx->buf + ctx->buf_len, 0, 56U - ctx->buf_len);
+    for (int i = 0; i < 8; i++) {
+        ctx->buf[56 + i] = (uint8_t)(ctx->total_bits >> (56 - i * 8));
+    }
+    sha256_compress(ctx, ctx->buf);
+    for (int i = 0; i < 8; i++) {
+        out[i * 4]     = (uint8_t)(ctx->h[i] >> 24);
+        out[i * 4 + 1] = (uint8_t)(ctx->h[i] >> 16);
+        out[i * 4 + 2] = (uint8_t)(ctx->h[i] >> 8);
+        out[i * 4 + 3] = (uint8_t)(ctx->h[i]);
+    }
+}
+
+static const mbedtls_md_info_t s_md_sha256_info = { .type = MBEDTLS_MD_SHA256 };
+
+const mbedtls_md_info_t *mbedtls_md_info_from_type(mbedtls_md_type_t md_type)
+{
+    if (md_type == MBEDTLS_MD_SHA256) {
+        return &s_md_sha256_info;
+    }
+    return NULL;
+}
+
+int mbedtls_md_hmac(const mbedtls_md_info_t *md_info,
+                    const unsigned char *key,
+                    size_t keylen,
+                    const unsigned char *input,
+                    size_t ilen,
+                    unsigned char *output)
+{
+    if (!md_info || md_info->type != MBEDTLS_MD_SHA256 || !key || !output) {
+        return -1;
+    }
+    uint8_t k_block[64];
+    memset(k_block, 0, sizeof(k_block));
+    if (keylen > 64U) {
+        shim_sha256_ctx_t kctx;
+        sha256_init(&kctx);
+        sha256_update(&kctx, key, keylen);
+        sha256_final(&kctx, k_block);
+    } else if (keylen > 0U) {
+        memcpy(k_block, key, keylen);
+    }
+
+    uint8_t ipad[64], opad[64];
+    for (size_t i = 0; i < 64U; i++) {
+        ipad[i] = (uint8_t)(k_block[i] ^ 0x36U);
+        opad[i] = (uint8_t)(k_block[i] ^ 0x5CU);
+    }
+
+    uint8_t inner_hash[32];
+    shim_sha256_ctx_t ictx;
+    sha256_init(&ictx);
+    sha256_update(&ictx, ipad, sizeof(ipad));
+    if (input && ilen > 0U) {
+        sha256_update(&ictx, input, ilen);
+    }
+    sha256_final(&ictx, inner_hash);
+
+    shim_sha256_ctx_t octx;
+    sha256_init(&octx);
+    sha256_update(&octx, opad, sizeof(opad));
+    sha256_update(&octx, inner_hash, sizeof(inner_hash));
+    sha256_final(&octx, output);
+    return 0;
 }

@@ -76,6 +76,8 @@ uint32_t edge_syslog_inflight_count(void);
 
 /* Stateless codec & validation helpers in edge_cache_v3_codec.c */
 bool edge_storage_slot_is_all_ff(const uint8_t *buf, size_t len);
+uint32_t edge_seq_diff(uint32_t newer, uint32_t older);
+bool edge_seq_is_newer(uint32_t a, uint32_t b);
 uint32_t edge_cache_v3_crc(const cache_entry_v3_t *entry);
 bool edge_cache_is_magic_valid(uint32_t magic);
 bool edge_cache_is_magic_sent(uint32_t magic);

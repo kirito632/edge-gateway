@@ -9,6 +9,9 @@
 extern "C" {
 #endif
 
+#define MODBUS_RELAY_SLAVE_ADDR 0x01U
+#define MODBUS_RELAY_REG_ADDR   0x0010U
+
 typedef struct {
     uint8_t  dev_addr;
     uint8_t  func;
@@ -51,7 +54,19 @@ esp_err_t modbus_read_registers(uint8_t addr, uint8_t func, uint16_t reg_start,
 esp_err_t modbus_write_single_register(uint8_t addr, uint16_t reg_addr, uint16_t value);
 
 /**
- * @brief Return the last confirmed relay coil/register state (0 = OFF, 1 = ON).
+ * @brief Set the desired startup relay state and attempt an immediate hardware write.
+ *        If the hardware write fails, desired state is preserved for NVS persistence and
+ *        retried on non-backoff poll cycles of slave 0x01.
+ */
+void modbus_set_desired_relay_state(bool on);
+
+/**
+ * @brief Return true if hardware relay state has been synchronized with desired state.
+ */
+bool modbus_is_relay_synced(void);
+
+/**
+ * @brief Return the desired/confirmed relay coil/register state (0 = OFF, 1 = ON).
  */
 bool modbus_get_relay_state(void);
 

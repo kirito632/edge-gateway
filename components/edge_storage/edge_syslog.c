@@ -57,7 +57,7 @@ static void scan_syslog_partition(void)
                 continue;
             }
             valid_cnt++;
-            if (!has_any || entry->seq_id > max_seq) {
+            if (!has_any || edge_seq_is_newer(entry->seq_id, max_seq)) {
                 max_seq     = entry->seq_id;
                 max_seq_off = off;
                 has_any     = true;
@@ -348,7 +348,7 @@ size_t edge_syslog_read_reverse(uint32_t skip_newest,
         if (raw.magic != SYSLOG_MAGIC_V2 || raw.seq_id == 0 || raw.seq_id == 0xFFFFFFFFU) {
             break;
         }
-        if (has_prev_seq && raw.seq_id >= prev_seq) {
+        if (has_prev_seq && !edge_seq_is_newer(prev_seq, raw.seq_id)) {
             break;
         }
         prev_seq     = raw.seq_id;

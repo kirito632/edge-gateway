@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "ble_prov_core.h"
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -39,6 +40,16 @@ uint32_t telemetry_service_get_mqtt_upload_stack_hwm_bytes(void);
  * @brief UI button callback to toggle simulated offline state on net_mqtt.
  */
 bool telemetry_service_ui_toggle_sim_offline(void);
+
+/**
+ * @brief Decoupled Core 0 callback invoked to push periodic/critical BLE status snapshots.
+ */
+typedef esp_err_t (*telemetry_ble_status_cb_t)(const ble_status_snapshot_t *snap, bool critical);
+
+/**
+ * @brief Register the non-blocking Core 0 BLE status push callback (e.g. ble_gateway_update_status).
+ */
+void telemetry_service_set_ble_status_cb(telemetry_ble_status_cb_t cb);
 
 #ifdef __cplusplus
 }

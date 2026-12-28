@@ -1,4 +1,4 @@
-# AI-Workflow CORE v4.5
+# AI-Workflow CORE v4.6
 
 > 个人开发 + AI 结对（`esp32-s3-edge-gateway` 本地化版）。目标：**规划期消除不确定性，最少轮次一次做对，不连锁破坏其他功能**。
 > 本文件是每个任务流程与守则的**主入口**（配合 `AGENTS.md`、`MEMORY.md`、`STATES.md` 索引与 `pitfalls/` 命中项）；其余文件按文末「按需加载表」读取。
@@ -44,7 +44,7 @@ Step 5 交付核对         ══ 闸门 2：验收 → 验收后落盘 ══
 - **R 轨**：命中任一「需批准」红线、需修改/删除既有测试或夹具、或红线不确定 → 停在闸门 1 等“同意/批准”，并建 `task.md`。
 - **N 轨直通**：`MEMORY.md` 已 `initialized`；无「需批准」红线；不改旧测试；无需求歧义；目标文件开始前干净；预计改动 **≤2 个手写文件**；验收标准可由需求直接推导 → 用 3~5 行简述方案（**必须列出文件清单与 `[告知]` 项**）后直接实施，仅在闸门 2 交付一次。**该简述即冻结范围**。
 - **其余 N 轨** → 停在闸门 1 等一次回复；≥3 个手写文件时建 `task.md`。
-- **高风险**（与轨道正交，叠加执行 `reference/high_risk.md`）：改 Flash 持久化格式/分区布局/NVS 语义、改双核并发/看门狗/OTA 回滚逻辑、破坏性 MQTT 协议变更、或改 ≥5 个手写文件。
+- **高风险**（与轨道正交，叠加执行 `reference/high_risk.md`）：改 Flash 持久化格式/分区布局/NVS 语义、改双核并发/看门狗/OTA 回滚逻辑、破坏性 MQTT 协议变更、或改 **≥6 个手写文件**（与 `plan-tasks` 单任务 `≤5` 个手写文件上限衔接）。
 
 停在闸门 1 时输出**一份**消息：
 1. **方案**：改哪些文件（含 `STATES.md` 是否需同步）、怎么改、Out-of-Scope、是否需改既有测试、`[告知]` 项。
@@ -58,7 +58,7 @@ Step 5 交付核对         ══ 闸门 2：验收 → 验收后落盘 ══
 
 ### Step 4 实施
 1. 遵守 §四；只改冻结范围内文件，新增文件先登记。
-2. **契约同步**：状态机/错误码/跨模块契约有增删改时，`STATES.md` 登记块与索引**与代码同一批修改**（属于冻结范围，须在方案中列出）。
+2. **契约同步**：状态机/错误码/跨模块契约有增删改时，`STATES.md` 登记块与索引**与代码同一批修改**（属于冻结范围，须在方案中列出）；若架构演进重命名或替换了 `AGENTS.md` / `MEMORY.md` / `.agents/skills/` 引用的顶层锁名、结构体或组件目录，须在闸门 1 同步报批红线 #7 一并更新（由 `test_ai_workflow_sync.py` 自动守护）。
 3. 遇「新事实」或「新红线」→ **停止编码**，走 §五。N 轨直通若需超出简述的文件清单、或发现要改旧测试 → 视为新事实，升级为闸门 1。
 4. 熔断：同一根因假设连续 2 次修复失败，**或**本任务累计 4 次失败尝试（不论假设是否相同）→ 读 `reference/recovery.md`。
 
@@ -90,7 +90,7 @@ Step 5 交付核对         ══ 闸门 2：验收 → 验收后落盘 ══
 
 **需批准（命中任一 → R 轨）**：
 1. **可见行为**：有意改变设备串口/MQTT 指令契约、LVGL 界面/按键交互或遥测 JSON 结构。修回预期行为、需求原文已明确的目标行为不算。
-2. **数据与持久化**：对 `cache`/`syslog` 二进制结构体（`cache_entry_t`）、Flash 分区表（`partitions.csv`）、NVS `"gw_cfg"` 键语义做**破坏性**变更，或触及不变量 #2、#3、#5 的存储/回滚布局。
+2. **数据与持久化**：对 `cache`/`syslog` 二进制结构体（`cache_entry_v3_t`/`cache_entry_t`/`syslog_entry_t`）、Flash 分区表（`partitions.csv`）、NVS 持久化命名空间与原子 Blob 契约（`"gw_cfg"`/`"gw_net"`/`"gw_sys"`/`"gw_sec"`）做**破坏性**变更，或触及不变量 #2、#3、#5 的存储/回滚布局。
 3. **安全与凭据边界**：Wi-Fi/MQTT 认证、TLS/HTTP OTA 安全策略、日志脱敏、敏感文件（清单见 `MEMORY.md`）。
 4. **外部服务与网络依赖**：改变默认 Broker、OTA 远端地址策略或引入需真实外网才能运行的默认单测。
 5. **依赖与工程配置**：`idf_component.yml`、`dependencies.lock`、`CMakeLists.txt`、`sdkconfig.defaults`、`Kconfig.projbuild`、`diagram.json`（引脚映射与外设配置）；**修改或删除**既有测试与夹具。
@@ -138,5 +138,6 @@ Step 5 交付核对         ══ 闸门 2：验收 → 验收后落盘 ══
 | 熔断、回滚、放弃任务 | `reference/recovery.md` |
 | 新增/修改状态机或错误码 | `STATES.md` 登记模板（复杂并发参考 `examples/STATES_EXAMPLE.md`） |
 | 新建/拆分/审计里程碑 `specs/<ver>/tasks.md` | `.agents/skills/plan-tasks/SKILL.md`（与 `specs/README.md`） |
+| 开发者要求“审核代码/审查实现/Code Review”或里程碑 `Review Gate` | `.agents/skills/review-code/SKILL.md`（独立只读反例举证与收敛判停） |
 | 开发者回复“验收通过”且属问题修复/性能优化/功能改动 | `.agents/skills/record-change/SKILL.md`（归档至 `docs/changes/`） |
 | 交接 | `templates/handover_template.md` |

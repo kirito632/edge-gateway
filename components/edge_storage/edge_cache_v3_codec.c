@@ -12,6 +12,28 @@ bool edge_storage_slot_is_all_ff(const uint8_t *buf, size_t len)
     return true;
 }
 
+/* Valid seq_id domain is [1, 0xFFFFFFFE] (N = 2^32 - 2 values, excluding 0 and 0xFFFFFFFF). */
+#define EDGE_SEQ_MODULUS 0xFFFFFFFEU
+
+uint32_t edge_seq_diff(uint32_t newer, uint32_t older)
+{
+    if (newer == 0U || newer == 0xFFFFFFFFU || older == 0U || older == 0xFFFFFFFFU) {
+        return 0xFFFFFFFFU;
+    }
+    uint32_t ua = newer - 1U;
+    uint32_t ub = older - 1U;
+    return (ua >= ub) ? (ua - ub) : (EDGE_SEQ_MODULUS - (ub - ua));
+}
+
+bool edge_seq_is_newer(uint32_t a, uint32_t b)
+{
+    if (a == 0U || a == 0xFFFFFFFFU || b == 0U || b == 0xFFFFFFFFU || a == b) {
+        return false;
+    }
+    uint32_t dist = edge_seq_diff(a, b);
+    return (dist > 0U && dist < (EDGE_SEQ_MODULUS / 2U));
+}
+
 uint32_t edge_cache_v3_crc(const cache_entry_v3_t *entry)
 {
     const uint8_t *body = ((const uint8_t *)entry) + 12U;

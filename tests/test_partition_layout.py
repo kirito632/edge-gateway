@@ -75,12 +75,23 @@ class TestPartitionLayoutInvariants(unittest.TestCase):
             "CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y",
             "CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y",
             "CONFIG_SPIRAM_IGNORE_NOTFOUND=y",
+            "CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y",
+            "CONFIG_MBEDTLS_DEFAULT_MEM_ALLOC=y",
+            "CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096",
+            "CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768",
             "CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y",
             "CONFIG_GATEWAY_LCD_PIXEL_CLOCK_MHZ=20",
             "CONFIG_GATEWAY_LCD_DOUBLE_BUFFER=n",
         ]
         for line in required_lines:
             self.assertIn(line, text)
+        # Never force external-only mbedTLS allocation (breaks graceful fallback without PSRAM)
+        self.assertNotIn("CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y", text)
+
+        ble_text = (REPO_ROOT / "sdkconfig.defaults.ble").read_text(encoding="utf-8")
+        self.assertIn("CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_DEFAULT=y", ble_text)
+        self.assertIn("CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=5120", ble_text)
+        self.assertNotIn("CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y", ble_text)
 
 
 if __name__ == "__main__":

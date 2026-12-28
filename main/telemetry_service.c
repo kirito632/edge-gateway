@@ -2,18 +2,23 @@
 
 #include <stdatomic.h>
 #include <stdio.h>
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_task_wdt.h"
 #include "driver/gpio.h"
 #include "sdkconfig.h"
 
+#include "ble_gateway.h"
 #include "modbus_rtu.h"
+#include "edge_ota.h"
 #include "edge_storage.h"
 #include "net_mqtt.h"
 #include "gateway_ui.h"
+#include "prov_worker.h"
 
 static const char *TAG = "telemetry_svc";
 
@@ -34,6 +39,81 @@ static TaskHandle_t               s_sensor_task_handle      = NULL;
 static TaskHandle_t               s_mqtt_live_task_handle   = NULL;
 static TaskHandle_t               s_mqtt_upload_task_handle = NULL;
 static telemetry_self_test_hook_t s_self_test_hook          = NULL;
+static telemetry_ble_status_cb_t  s_ble_status_cb           = NULL;
+
+typedef struct {
+    bool initialized;
+    bool wifi_connected;
+    bool mqtt_connected;
+    bool relay_state;
+    char ota_state[16];
+} ble_crit_track_t;
+
+static const char *current_ota_state_str(void)
+{
+    edge_ota_state_t st = edge_ota_get_state();
+    if (st == EDGE_OTA_STATE_RUNNING) {
+        return "RUNNING";
+    }
+    if (st == EDGE_OTA_STATE_REBOOTING) {
+        return "REBOOTING";
+    }
+    if (edge_ota_is_pending_verify()) {
+        return "PENDING_VERIFY";
+    }
+    return "IDLE";
+}
+
+static void push_ble_status_snapshot(const gateway_telemetry_t *t,
+                                     bool periodic_dirty,
+                                     ble_crit_track_t *track)
+{
+    telemetry_ble_status_cb_t cb = s_ble_status_cb;
+    if (!cb || !t || !track) {
+        return;
+    }
+
+    bool wifi_ok  = net_mqtt_is_wifi_connected();
+    bool mqtt_ok  = net_mqtt_is_connected();
+    bool relay_on = modbus_get_relay_state();
+    const char *ota_str = current_ota_state_str();
+
+    bool critical = false;
+    if (track->initialized) {
+        if (wifi_ok != track->wifi_connected ||
+            mqtt_ok != track->mqtt_connected ||
+            relay_on != track->relay_state ||
+            strcmp(ota_str, track->ota_state) != 0) {
+            critical = true;
+        }
+    }
+
+    if (!critical && !periodic_dirty) {
+        return;
+    }
+
+    ble_status_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.wifi_connected     = wifi_ok;
+    snap.mqtt_connected     = mqtt_ok;
+    snap.relay_state        = relay_on;
+    snap.quality_mask       = t->quality_mask;
+    snap.temperature        = t->temperature;
+    snap.humidity           = t->humidity;
+    snap.light_lux          = (t->light_lux > 0.0f) ? (uint32_t)t->light_lux : 0U;
+    snap.cache_pending      = edge_cache_pending_count();
+    snap.internal_free_heap = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    strncpy(snap.ota_state, ota_str, sizeof(snap.ota_state) - 1U);
+
+    (void)cb(&snap, critical);
+
+    track->initialized    = true;
+    track->wifi_connected = wifi_ok;
+    track->mqtt_connected = mqtt_ok;
+    track->relay_state    = relay_on;
+    strncpy(track->ota_state, ota_str, sizeof(track->ota_state) - 1U);
+    track->ota_state[sizeof(track->ota_state) - 1U] = '\0';
+}
 
 static uint32_t task_stack_hwm_bytes(TaskHandle_t handle)
 {
@@ -43,8 +123,26 @@ static uint32_t task_stack_hwm_bytes(TaskHandle_t handle)
     return (uint32_t)(uxTaskGetStackHighWaterMark(handle) * sizeof(StackType_t));
 }
 
-static int format_telemetry_json(const telemetry_record_t *rec, char *buf, size_t buf_size)
+static int format_telemetry_json(const telemetry_record_t *rec,
+                                 bool include_epoch,
+                                 char *buf,
+                                 size_t buf_size)
 {
+    if (include_epoch && net_mqtt_is_time_synced()) {
+        int64_t epoch_s = net_mqtt_get_epoch_sec();
+        return snprintf(buf, buf_size,
+                        "{\"boot\":%lu,\"seq\":%lu,\"temp\":%.1f,\"humi\":%.1f,\"light\":%.0f,"
+                        "\"relay\":%d,\"ts\":%lu,\"q\":%u,\"epoch\":%lld}",
+                        (unsigned long)rec->boot_id,
+                        (unsigned long)rec->seq,
+                        rec->temperature,
+                        rec->humidity,
+                        rec->light_lux,
+                        rec->relay_state ? 1 : 0,
+                        (unsigned long)rec->timestamp_ms,
+                        (unsigned)rec->quality_mask,
+                        (long long)epoch_s);
+    }
     return snprintf(buf, buf_size,
                     "{\"boot\":%lu,\"seq\":%lu,\"temp\":%.1f,\"humi\":%.1f,\"light\":%.0f,\"relay\":%d,\"ts\":%lu,\"q\":%u}",
                     (unsigned long)rec->boot_id,
@@ -68,6 +166,9 @@ static void push_ui_snapshot(const gateway_telemetry_t *t)
         .wifi_connected = net_mqtt_is_wifi_connected(),
         .mqtt_connected = net_mqtt_is_connected(),
         .sim_offline    = net_mqtt_is_sim_offline(),
+        .ble_window     = (uint8_t)ble_gateway_get_window(),
+        .ble_connected  = ble_gateway_is_connected(),
+        .prov_active    = prov_worker_is_active(),
     };
     net_mqtt_get_ip_str(st.ip_str, sizeof(st.ip_str));
     gateway_ui_update_state(&st);
@@ -149,7 +250,7 @@ static void mqtt_live_task(void *arg)
     ESP_LOGI(TAG, "mqtt_live_task started on Core %d", xPortGetCoreID());
 
     telemetry_record_t rec = {0};
-    char json_buf[128];
+    char json_buf[160];
 
     while (1) {
         esp_task_wdt_reset();
@@ -159,7 +260,7 @@ static void mqtt_live_task(void *arg)
             if (!net_mqtt_is_connected()) {
                 continue;
             }
-            int len = format_telemetry_json(&rec, json_buf, sizeof(json_buf));
+            int len = format_telemetry_json(&rec, true, json_buf, sizeof(json_buf));
             if (len <= 0 || (size_t)len >= sizeof(json_buf)) {
                 continue;
             }
@@ -184,9 +285,13 @@ static void mqtt_upload_task(void *arg)
 
     telemetry_record_t rec = {0};
     gateway_telemetry_t last_ui_telemetry = {0};
-    char json_buf[128];
+    ble_crit_track_t ble_track = {0};
+    char json_buf[160];
     char cached_buf[128];
     bool was_offline_caching = false;
+    uint8_t last_ui_ble_window = 0xFFU;
+    bool    last_ui_ble_conn   = false;
+    bool    last_ui_prov_act   = false;
 
     while (1) {
         esp_task_wdt_reset();
@@ -212,9 +317,10 @@ static void mqtt_upload_task(void *arg)
             last_ui_telemetry.humidity     = rec.humidity;
             last_ui_telemetry.light_lux    = rec.light_lux;
             last_ui_telemetry.timestamp_ms = rec.timestamp_ms;
+            last_ui_telemetry.quality_mask = rec.quality_mask;
             ui_dirty = true;
 
-            int len = format_telemetry_json(&rec, json_buf, sizeof(json_buf));
+            int len = format_telemetry_json(&rec, true, json_buf, sizeof(json_buf));
             if (len <= 0 || (size_t)len >= sizeof(json_buf)) {
                 continue;
             }
@@ -285,7 +391,7 @@ static void mqtt_upload_task(void *arg)
                 if (berr == ESP_OK && batch_cnt > 0) {
                     const char *payload_ptr = NULL;
                     if (CONFIG_GATEWAY_HISTORY_BATCH_SIZE == 1 || batch_cnt == 1) {
-                        int n = format_telemetry_json(&batch_recs[0], cached_buf, sizeof(cached_buf));
+                        int n = format_telemetry_json(&batch_recs[0], false, cached_buf, sizeof(cached_buf));
                         if (n > 0 && (size_t)n < sizeof(cached_buf)) {
                             payload_ptr = cached_buf;
                         }
@@ -297,6 +403,7 @@ static void mqtt_upload_task(void *arg)
                                 s_batch_buf[pos++] = ',';
                             }
                             int n = format_telemetry_json(&batch_recs[i],
+                                                          false,
                                                           s_batch_buf + pos,
                                                           sizeof(s_batch_buf) - pos - 2);
                             if (n <= 0 || pos + (size_t)n + 2 >= sizeof(s_batch_buf)) {
@@ -358,9 +465,24 @@ static void mqtt_upload_task(void *arg)
             }
         }
 
+        /* Immediate UI refresh (<250ms) when BLE window, connection, or provisioning state transitions */
+        uint8_t cur_ble_win  = (uint8_t)ble_gateway_get_window();
+        bool    cur_ble_conn = ble_gateway_is_connected();
+        bool    cur_prov_act = prov_worker_is_active();
+        if (cur_ble_win != last_ui_ble_window ||
+            cur_ble_conn != last_ui_ble_conn ||
+            cur_prov_act != last_ui_prov_act) {
+            last_ui_ble_window = cur_ble_win;
+            last_ui_ble_conn   = cur_ble_conn;
+            last_ui_prov_act   = cur_prov_act;
+            ui_dirty           = true;
+        }
+
         if (ui_dirty) {
             push_ui_snapshot(&last_ui_telemetry);
         }
+        /* Non-blocking Core 0 BLE status push (coalesced periodic + high-priority transitions) */
+        push_ble_status_snapshot(&last_ui_telemetry, ui_dirty, &ble_track);
     }
 }
 
@@ -450,4 +572,9 @@ bool telemetry_service_ui_toggle_sim_offline(void)
     bool next_offline = !net_mqtt_is_sim_offline();
     net_mqtt_set_sim_offline(next_offline);
     return next_offline;
+}
+
+void telemetry_service_set_ble_status_cb(telemetry_ble_status_cb_t cb)
+{
+    s_ble_status_cb = cb;
 }
